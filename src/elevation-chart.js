@@ -37,7 +37,11 @@ export class ElevationChart {
 
     // Display Units System ('metric' or 'imperial')
     this.units = "imperial";
-    
+
+    // Color coding options
+    this.colorCodeSpeed = false;
+    this.colorCodeClimbs = false;
+
     this.padding = { top: 30, right: 20, bottom: 35, left: 65 };
     this.chartWidth = 0;
     this.chartHeight = 0;
@@ -404,28 +408,45 @@ export class ElevationChart {
     }
 
     // 4. Draw the Stroke Profiles
-    // Completed stroke highlighted in cyan
-    if (activeProgressIdx > 0) {
-      ctx.beginPath();
-      ctx.moveTo(getX(pts[0].dist_m), getY(pts[0].ele));
-      for (let i = 1; i <= activeProgressIdx; i++) {
-        ctx.lineTo(getX(pts[i].dist_m), getY(pts[i].ele));
+    if (this.colorCodeSpeed && this.route.hasTimestamps) {
+      // Color-code each elevation profile segment by recorded activity pace zone
+      for (let i = 0; i < N - 1; i++) {
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const isCompleted = i < activeProgressIdx;
+        ctx.beginPath();
+        ctx.moveTo(getX(p1.dist_m), getY(p1.ele));
+        ctx.lineTo(getX(p2.dist_m), getY(p2.ele));
+        ctx.strokeStyle = isCompleted
+          ? (p1.paceColor || "#3b82f6")
+          : (p1.paceColor ? `${p1.paceColor}55` : "rgba(255, 255, 255, 0.25)");
+        ctx.lineWidth = isCompleted ? 4.0 : 2.5;
+        ctx.stroke();
       }
-      ctx.strokeStyle = "#00d2ff";
-      ctx.lineWidth = 3.5;
-      ctx.stroke();
-    }
+    } else {
+      // Completed stroke highlighted in cyan
+      if (activeProgressIdx > 0) {
+        ctx.beginPath();
+        ctx.moveTo(getX(pts[0].dist_m), getY(pts[0].ele));
+        for (let i = 1; i <= activeProgressIdx; i++) {
+          ctx.lineTo(getX(pts[i].dist_m), getY(pts[i].ele));
+        }
+        ctx.strokeStyle = "#00d2ff";
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+      }
 
-    // Remaining stroke in translucent grey
-    if (activeProgressIdx < N - 1) {
-      ctx.beginPath();
-      ctx.moveTo(getX(pts[activeProgressIdx].dist_m), getY(pts[activeProgressIdx].ele));
-      for (let i = activeProgressIdx + 1; i < N; i++) {
-        ctx.lineTo(getX(pts[i].dist_m), getY(pts[i].ele));
+      // Remaining stroke in translucent grey
+      if (activeProgressIdx < N - 1) {
+        ctx.beginPath();
+        ctx.moveTo(getX(pts[activeProgressIdx].dist_m), getY(pts[activeProgressIdx].ele));
+        for (let i = activeProgressIdx + 1; i < N; i++) {
+          ctx.lineTo(getX(pts[i].dist_m), getY(pts[i].ele));
+        }
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+        ctx.lineWidth = 3.0;
+        ctx.stroke();
       }
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
-      ctx.lineWidth = 3.0;
-      ctx.stroke();
     }
 
     // 5. Draw Waypoint / Station Indicators along the line
@@ -513,7 +534,7 @@ export class ElevationChart {
       // Focal dot
       ctx.beginPath();
       ctx.arc(hx, hy, 7, 0, 2 * Math.PI);
-      ctx.fillStyle = "#ffffff";
+      ctx.fillStyle = hoverPt.paceColor || "#ffffff";
       ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
       ctx.shadowBlur = 4;
       ctx.fill();
@@ -524,12 +545,9 @@ export class ElevationChart {
       const distText = `${(hoverPt.dist_m * distScale).toFixed(2)} ${distUnit}`;
       const gradeText = `${hoverPt.grade.toFixed(1)}%`;
 
-      ctx.fillStyle = "rgba(20, 20, 20, 0.85)";
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.15)";
-      ctx.lineWidth = 1;
-      
-      const cardWidth = 120;
-      const cardHeight = 62;
+      const hasTime = hoverPt.elapsedSec !== undefined && this.route.hasTimestamps;
+      const cardWidth = hasTime ? 190 : 120;
+      const cardHeight = hasTime ? 104 : 62;
       let cardX = hx + 10;
       
       // Prevent edge cutting off (right border constraint)
@@ -543,6 +561,10 @@ export class ElevationChart {
 
       const cardY = Math.max(this.padding.top, Math.min(hy - cardHeight / 2, this.padding.top + this.chartHeight - cardHeight));
 
+      ctx.fillStyle = "rgba(20, 20, 20, 0.9)";
+      ctx.strokeStyle = hoverPt.paceColor ? `${hoverPt.paceColor}88` : "rgba(255, 255, 255, 0.15)";
+      ctx.lineWidth = 1.2;
+
       ctx.beginPath();
       ctx.roundRect(cardX, cardY, cardWidth, cardHeight, 6);
       ctx.fill();
@@ -554,6 +576,24 @@ export class ElevationChart {
       ctx.fillText(`Dist: ${distText}`, cardX + 8, cardY + 16);
       ctx.fillText(`Ele: ${valText}`, cardX + 8, cardY + 34);
       ctx.fillText(`Grade: ${gradeText}`, cardX + 8, cardY + 52);
+
+      if (hasTime) {
+        const hrs = Math.floor(hoverPt.elapsedSec / 3600);
+        const mins = Math.floor((hoverPt.elapsedSec % 3600) / 60);
+        const secs = Math.floor(hoverPt.elapsedSec % 60);
+        const timeStr = hrs > 0
+          ? `${hrs}:${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`
+          : `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+        const paceVal = isImperial ? hoverPt.paceMinPerMi : hoverPt.paceMinPerKm;
+        const totalPaceSecs = Math.round((paceVal || 0) * 60);
+        const paceStr = hoverPt.isStopped
+          ? "0:00 (⏸️ STOPPED)"
+          : `${Math.floor(totalPaceSecs / 60)}:${(totalPaceSecs % 60).toString().padStart(2, "0")} ${isImperial ? "min/mi" : "min/km"}`;
+
+        ctx.fillText(`Time: ${timeStr}`, cardX + 8, cardY + 70);
+        ctx.fillStyle = hoverPt.paceColor || "#38bdf8";
+        ctx.fillText(`Pace: ${paceStr}`, cardX + 8, cardY + 88);
+      }
     }
 
     // 7. Draw Waypoint Hover Popover Pane
@@ -635,18 +675,24 @@ export class ElevationChart {
       const pt = this.route.trackpoints[activeIdx];
       const grade = pt ? (pt.grade || 0) : 0;
       
-      // Why extract target pace?
+      // Why extract target or activity pace?
       // During camera fly-through playback or scrubber dragging, runners want to see their
-      // authoritative target pace alongside grade. We lookup the active sector by distance
-      // (or fallback to nominal 10.0 min/unit) to keep both vertical side visualizers synchronized.
+      // recorded instantaneous pace (for timestamped activities) or planned sector target pace
+      // (for planned courses) alongside grade so both vertical side visualizers stay synchronized.
       let targetPace = 10.0;
-      if (this.route.executionPlan && this.route.executionPlan.sectors && this.route.executionPlan.sectors.length > 0) {
+      let paceCategory = null;
+      const isImperial = this.units === "imperial";
+
+      if (this.route.hasTimestamps && pt && pt.paceMinPerMi !== undefined) {
+        targetPace = isImperial ? pt.paceMinPerMi : pt.paceMinPerKm;
+        paceCategory = pt.paceCategory || null;
+      } else if (this.route.executionPlan && this.route.executionPlan.sectors && this.route.executionPlan.sectors.length > 0) {
         const matchingSec = this.route.executionPlan.sectors.find(s => pt && pt.dist_m >= s.start_dist_m && pt.dist_m <= s.end_dist_m) || this.route.executionPlan.sectors[0];
         if (matchingSec && matchingSec.target_pace_min) {
           targetPace = matchingSec.target_pace_min;
         }
       }
-      this.terrainVisualizer.update(grade, targetPace, this.units);
+      this.terrainVisualizer.update(grade, targetPace, this.units, paceCategory);
     }
   }
 

@@ -199,6 +199,306 @@ export function recalculateRouteMetrics(route) {
   });
 
   route.waypoints.sort((a, b) => a.dist_m - b.dist_m);
+
+  // Recompute timestamped activity telemetry (elapsed times, smoothed speed, pace zones)
+  // whenever trackpoints or distances are recalculated so downstream visualizers stay in sync.
+  computeActivityTelemetry(route);
+}
+
+/**
+ * Classifies an instantaneous activity speed relative to the runner's overall average moving speed.
+ *
+ * Why classify relative to average moving speed instead of fixed pace cutoffs?
+ * An elite runner's recovery jog and a hiker's fast effort have completely different absolute paces.
+ * Normalizing by `avgMovingSpeedMps` ensures speed color-coding highlights meaningful relative
+ * surges (fast), cruising (steady), climbs/recovery (slow), and pauses (stopped) for any athlete.
+ *
+ * @param {number} speedMps Instantaneous speed in meters per second
+ * @param {number} [avgMovingSpeedMps=2.78] Overall activity average moving speed in m/s
+ * @param {string} [units="imperial"] 'imperial' or 'metric'
+ * @returns {{key: string, label: string, emoji: string, hex: string, bg: string, isStopped: boolean}}
+ */
+export function classifyActivityPace(speedMps, avgMovingSpeedMps = 2.78, units = "imperial") {
+  if (speedMps === null || speedMps === undefined || !Number.isFinite(speedMps) || speedMps < 0.3) {
+    return {
+      key: "stopped",
+      label: "STOPPED / REST",
+      emoji: "⏸️",
+      hex: "#ef4444", // Red
+      bg: "rgba(239, 68, 68, 0.15)",
+      isStopped: true
+    };
+  }
+
+  // Calculate speed ratio relative to the runner's average moving speed
+  const ratio = avgMovingSpeedMps > 0 ? speedMps / avgMovingSpeedMps : 1.0;
+
+  if (ratio >= 1.2) {
+    return {
+      key: "fast",
+      label: "FAST CRUISE",
+      emoji: "⚡",
+      hex: "#10b981", // Emerald Green
+      bg: "rgba(16, 185, 129, 0.15)",
+      isStopped: false
+    };
+  } else if (ratio >= 0.8) {
+    return {
+      key: "steady",
+      label: "STEADY PACE",
+      emoji: "🏃",
+      hex: "#3b82f6", // Level Blue
+      bg: "rgba(59, 130, 246, 0.15)",
+      isStopped: false
+    };
+  } else {
+    return {
+      key: "slow",
+      label: "SLOW / HIKE",
+      emoji: "🚶",
+      hex: "#f59e0b", // Amber
+      bg: "rgba(245, 158, 11, 0.15)",
+      isStopped: false
+    };
+  }
+}
+
+/**
+ * Interpolates coordinates and telemetry at a specific elapsed duration (seconds) along a
+ * timestamped track using binary search over monotonic `elapsedSec` values.
+ *
+ * @param {Object} route Parsed route object with timestamped trackpoints
+ * @param {number} elapsedSec Elapsed time from activity start in seconds
+ * @returns {Object|null} Interpolated trackpoint with lat, lon, ele, dist_m, speed, pace, grade, index
+ */
+export function getInterpolatedPointByTime(route, elapsedSec) {
+  if (!route || !route.trackpoints || route.trackpoints.length === 0) return null;
+  const pts = route.trackpoints;
+  const maxElapsed = route.totalDurationSec || pts[pts.length - 1].elapsedSec || 0;
+
+  if (elapsedSec <= 0) return { ...pts[0], index: 0 };
+  if (elapsedSec >= maxElapsed) return { ...pts[pts.length - 1], index: pts.length - 1 };
+
+  let low = 0;
+  let high = pts.length - 1;
+  let idx = 0;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    if ((pts[mid].elapsedSec || 0) <= elapsedSec) {
+      idx = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  const p1 = pts[idx];
+  const p2 = pts[Math.min(pts.length - 1, idx + 1)];
+  const tSpan = (p2.elapsedSec || 0) - (p1.elapsedSec || 0);
+  const factor = tSpan > 0 ? (elapsedSec - (p1.elapsedSec || 0)) / tSpan : 0;
+
+  return {
+    lat: p1.lat + (p2.lat - p1.lat) * factor,
+    lon: p1.lon + (p2.lon - p1.lon) * factor,
+    ele: p1.ele + (p2.ele - p1.ele) * factor,
+    dist_m: p1.dist_m + (p2.dist_m - p1.dist_m) * factor,
+    grade: p1.grade !== undefined ? p1.grade + ((p2.grade || 0) - p1.grade) * factor : 0,
+    speedMps: p1.speedMps !== undefined ? p1.speedMps + ((p2.speedMps || 0) - p1.speedMps) * factor : undefined,
+    speedMph: p1.speedMph !== undefined ? p1.speedMph + ((p2.speedMph || 0) - p1.speedMph) * factor : undefined,
+    speedKmh: p1.speedKmh !== undefined ? p1.speedKmh + ((p2.speedKmh || 0) - p1.speedKmh) * factor : undefined,
+    paceMinPerMi: p1.paceMinPerMi,
+    paceMinPerKm: p1.paceMinPerKm,
+    paceCategory: p1.paceCategory || "steady",
+    paceLabel: p1.paceLabel || "STEADY PACE",
+    paceEmoji: p1.paceEmoji || "🏃",
+    paceColor: p1.paceColor || "#3b82f6",
+    paceBg: p1.paceBg || "rgba(59, 130, 246, 0.15)",
+    isStopped: p1.isStopped || false,
+    elapsedSec,
+    index: idx + factor
+  };
+}
+
+/**
+ * Calculates activity telemetry (elapsed times, smoothed speeds, paces, classifications, and run stats)
+ * for routes containing valid timestamps across at least 50% of trackpoints.
+ *
+ * @param {object} route The route object containing trackpoints
+ * @param {string} [units="imperial"] 'imperial' or 'metric'
+ */
+export function computeActivityTelemetry(route, units = "imperial") {
+  if (!route) return;
+  const pts = route.trackpoints;
+  if (!pts || pts.length < 2) {
+    route.hasTimestamps = false;
+    return;
+  }
+
+  const validTimePts = pts.filter(p => p.time && !isNaN(new Date(p.time).getTime()));
+  if (validTimePts.length < 2 || (validTimePts.length / pts.length) < 0.5) {
+    route.hasTimestamps = false;
+    return;
+  }
+
+  route.hasTimestamps = true;
+  const startTimeMs = new Date(validTimePts[0].time).getTime();
+
+  // 1. Assign elapsedSec to all points (interpolating by distance for occasional missing timestamps)
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    if (pt.time && !isNaN(new Date(pt.time).getTime())) {
+      const t = new Date(pt.time).getTime();
+      pt.elapsedSec = Math.max(0, (t - startTimeMs) / 1000);
+    } else {
+      let prevIdx = i - 1;
+      while (prevIdx >= 0 && pts[prevIdx].elapsedSec === undefined) prevIdx--;
+      let nextIdx = i + 1;
+      while (nextIdx < pts.length && (!pts[nextIdx].time || isNaN(new Date(pts[nextIdx].time).getTime()))) nextIdx++;
+
+      const prevT = prevIdx >= 0 ? pts[prevIdx].elapsedSec : 0;
+      const nextT = nextIdx < pts.length ? Math.max(0, (new Date(pts[nextIdx].time).getTime() - startTimeMs) / 1000) : prevT;
+      const prevD = prevIdx >= 0 ? pts[prevIdx].dist_m : 0;
+      const nextD = nextIdx < pts.length ? pts[nextIdx].dist_m : prevD;
+
+      const dSpan = nextD - prevD;
+      const frac = dSpan > 0 ? (pt.dist_m - prevD) / dSpan : 0;
+      pt.elapsedSec = prevT + frac * (nextT - prevT);
+    }
+  }
+
+  // Enforce monotonic non-decreasing elapsed times so binary search in getInterpolatedPointByTime is always valid
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i].elapsedSec < pts[i - 1].elapsedSec) {
+      pts[i].elapsedSec = pts[i - 1].elapsedSec;
+    }
+  }
+
+  const totalDurationSec = pts[pts.length - 1].elapsedSec || 0;
+  route.totalDurationSec = totalDurationSec;
+
+  // 2. Calculate speeds with a ~10s lookback window to dampen GPS jitter while preserving stopped intervals
+  const rawSpeeds = new Array(pts.length);
+  for (let i = 0; i < pts.length; i++) {
+    if (i === 0) {
+      rawSpeeds[0] = 0;
+      continue;
+    }
+    const curr = pts[i];
+    const prev = pts[i - 1];
+    const stepDist = curr.dist_m - prev.dist_m;
+    const stepTime = curr.elapsedSec - prev.elapsedSec;
+
+    if (stepTime <= 0.2 || stepDist < 0.5 || (stepTime > 0 && (stepDist / stepTime) < 0.3)) {
+      rawSpeeds[i] = 0;
+      continue;
+    }
+
+    let j = i - 1;
+    while (j > 0 && curr.elapsedSec - pts[j].elapsedSec < 10) {
+      j--;
+    }
+    const base = pts[j];
+    const dDist = curr.dist_m - base.dist_m;
+    const dTime = curr.elapsedSec - base.elapsedSec;
+    if (dTime > 0.5 && dDist >= 0) {
+      rawSpeeds[i] = Math.min(15.0, dDist / dTime); // Cap at 15 m/s (~33 mph) to eliminate GPS teleport glitches
+    } else {
+      rawSpeeds[i] = stepTime > 0 ? (stepDist / stepTime) : 0;
+    }
+  }
+
+  // Apply 5-point moving average smoothing on moving speeds without blurring stopped states
+  const smoothedSpeeds = new Array(pts.length);
+  const win = 2;
+  for (let i = 0; i < pts.length; i++) {
+    if (rawSpeeds[i] < 0.3) {
+      smoothedSpeeds[i] = rawSpeeds[i];
+      continue;
+    }
+    let sum = 0;
+    let cnt = 0;
+    const start = Math.max(0, i - win);
+    const end = Math.min(pts.length - 1, i + win);
+    for (let k = start; k <= end; k++) {
+      sum += rawSpeeds[k];
+      cnt++;
+    }
+    smoothedSpeeds[i] = sum / cnt;
+  }
+
+  // 3. Compute moving time and overall activity summary stats
+  let movingTimeSec = 0;
+  let movingDistM = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const dt = pts[i].elapsedSec - pts[i - 1].elapsedSec;
+    const dd = pts[i].dist_m - pts[i - 1].dist_m;
+    if (smoothedSpeeds[i] >= 0.4) {
+      movingTimeSec += dt;
+      movingDistM += dd;
+    }
+  }
+  if (movingTimeSec <= 0) movingTimeSec = totalDurationSec;
+
+  const avgMovingSpeedMps = movingTimeSec > 0
+    ? (movingDistM > 0 ? movingDistM / movingTimeSec : route.totalDistance / movingTimeSec)
+    : 2.78;
+  route.movingTimeSec = movingTimeSec;
+  route.stoppedTimeSec = Math.max(0, totalDurationSec - movingTimeSec);
+  route.avgMovingSpeedMps = avgMovingSpeedMps;
+  route.avgMovingPaceMinMi = (movingTimeSec / 60) / ((route.totalDistance || 1) / 1609.344);
+  route.avgMovingPaceMinKm = (movingTimeSec / 60) / ((route.totalDistance || 1) / 1000);
+
+  let timeFastSec = 0;
+  let timeSteadySec = 0;
+  let timeSlowSec = 0;
+  let timeStoppedSec = 0;
+  let maxSpeedMps = 0;
+  let fastestPaceMinMi = Infinity;
+
+  // 4. Assign speeds, paces, and pace-zone classifications to every trackpoint
+  for (let i = 0; i < pts.length; i++) {
+    const pt = pts[i];
+    const spd = smoothedSpeeds[i];
+    if (spd > maxSpeedMps) maxSpeedMps = spd;
+
+    const speedMph = spd * 2.23694;
+    const speedKmh = spd * 3.6;
+    const paceMinMi = speedMph > 0.2 ? (60 / speedMph) : 99.0;
+    const paceMinKm = speedKmh > 0.3 ? (60 / speedKmh) : 99.0;
+
+    if (spd >= 0.5 && paceMinMi < fastestPaceMinMi) {
+      fastestPaceMinMi = paceMinMi;
+    }
+
+    const cls = classifyActivityPace(spd, avgMovingSpeedMps, units);
+
+    pt.speedMps = spd;
+    pt.speedMph = speedMph;
+    pt.speedKmh = speedKmh;
+    pt.paceMinPerMi = paceMinMi;
+    pt.paceMinPerKm = paceMinKm;
+    pt.paceCategory = cls.key;
+    pt.paceLabel = cls.label;
+    pt.paceEmoji = cls.emoji;
+    pt.paceColor = cls.hex;
+    pt.paceBg = cls.bg;
+    pt.isStopped = cls.isStopped;
+
+    if (i > 0) {
+      const dt = pts[i].elapsedSec - pts[i - 1].elapsedSec;
+      if (cls.key === "fast") timeFastSec += dt;
+      else if (cls.key === "steady") timeSteadySec += dt;
+      else if (cls.key === "slow") timeSlowSec += dt;
+      else timeStoppedSec += dt;
+    }
+  }
+
+  route.maxSpeedMps = maxSpeedMps;
+  route.fastestPaceMinMi = fastestPaceMinMi === Infinity ? route.avgMovingPaceMinMi : fastestPaceMinMi;
+  route.timeFastSec = timeFastSec;
+  route.timeSteadySec = timeSteadySec;
+  route.timeSlowSec = timeSlowSec;
+  route.timeStoppedSec = timeStoppedSec;
 }
 
 
@@ -839,6 +1139,7 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
     executionPlan
   };
 
+  computeActivityTelemetry(parsedRoute, units);
   calculateWarnings(parsedRoute, [], units, desertThresholdMiles);
   return parsedRoute;
 }

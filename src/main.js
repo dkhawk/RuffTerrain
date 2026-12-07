@@ -24,7 +24,7 @@
  * The preview controller iterates through trackpoint bearings to control camera panning and triggers contextual auto-pauses when approaching points of interest.
  */
 
-import { parseGPX, parseKML, reconcileCourse, getMetricsForPoint, calculateWarnings, haversine, snapToRouteSegments, recalculateRouteMetrics, classifyGradient, computeSectorGradient, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, isDefaultRunnerProfile, solvePacingTriangle, getRunnerProfiles, getActiveRunnerProfile, getActiveGoalPreset } from "./gpx-parser.js";
+import { parseGPX, parseKML, reconcileCourse, getMetricsForPoint, calculateWarnings, haversine, snapToRouteSegments, recalculateRouteMetrics, classifyGradient, computeSectorGradient, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, isDefaultRunnerProfile, solvePacingTriangle, getRunnerProfiles, getActiveRunnerProfile, getActiveGoalPreset, getInterpolatedPointByTime } from "./gpx-parser.js";
 import { writeGPX } from "./gpx-writer.js";
 import { correctRouteElevations } from "./fetch-elevation.js";
 import { sendToGemini, fetchAvailableModels, generateWaypointFromDescription } from "./gemini-client.js";
@@ -67,6 +67,7 @@ try {
 // Playback Fly-Through Preview States
 let playbackAnimationId = null;
 let playbackDistance = 0;
+let playbackElapsedSec = 0;
 let lastFrameTime = 0;
 let playbackInterval = null;
 let playbackIndex = 0;
@@ -80,6 +81,45 @@ let currentAbortController = null; // Active Gemini Chat API AbortController
 let isPlacingNewPoi = false; // Placement mode flag
 let tempPoiData = null; // Temporary snapped point coordinates
 let attachedFiles = []; // Array of attached files for Gemini chat
+
+// Multipliers for timestamped activity replay (1x real-time up to 600x fast-forward)
+const REPLAY_MULTIPLIERS = [1, 2, 5, 10, 20, 30, 60, 120, 300, 600];
+
+/**
+ * Maps the 1-10 playback speed slider value to a real-time replay multiplier.
+ * @param {number|string} sliderVal Slider value from 1 to 10
+ * @returns {number} Multiplier (1x to 600x)
+ */
+function getPlaybackMultiplier(sliderVal) {
+  const idx = Math.max(1, Math.min(10, parseInt(sliderVal, 10) || 5)) - 1;
+  return REPLAY_MULTIPLIERS[idx];
+}
+
+/**
+ * Updates the playback speed slider readout to display real-time multipliers (e.g., "20x")
+ * for timestamped activity runs or raw slider ticks for distance-based course previews.
+ */
+function updateSpeedLabel(sliderVal) {
+  if (!speedLabelVal) return;
+  const mult = getPlaybackMultiplier(sliderVal);
+  if (activeRoute?.hasTimestamps) {
+    speedLabelVal.textContent = `${mult}x`;
+  } else {
+    speedLabelVal.textContent = `${sliderVal}`;
+  }
+}
+
+/**
+ * Formats decimal minutes per unit into "M:SS" without 60-second rounding rollover.
+ * @param {number} paceMinutes Decimal minutes per mile or km
+ * @returns {string}
+ */
+function formatPaceMinSec(paceMinutes) {
+  const totalSecs = Math.max(0, Math.round((paceMinutes || 0) * 60));
+  const mins = Math.floor(totalSecs / 60);
+  const secs = (totalSecs % 60).toString().padStart(2, "0");
+  return `${mins}:${secs}`;
+}
 
 // ==========================================
 // DOM ELEMENT REFERENCES
@@ -552,6 +592,10 @@ document.addEventListener("DOMContentLoaded", () => {
       // User clicked specifically to scrub/jump coordinates
       pausePlayback();
       playbackIndex = index;
+      playbackDistance = activeRoute.trackpoints[index]?.dist_m || 0;
+      if (activeRoute.hasTimestamps) {
+        playbackElapsedSec = activeRoute.trackpoints[index]?.elapsedSec || 0;
+      }
       lastPausedPoiIndex = -1; // Reset so they can re-trigger POI pauses from this jump
       lastPausedPoiId = null;
       closePoiDetailDialog(false);
@@ -1648,19 +1692,52 @@ function updateHUD(index) {
     activeClimbInfoBox.classList.add("hidden");
   }
 
-  // 8. Update active segment tag display
+  // 8. Update active segment / activity pace readout in HUD
   const hudPlanBox = document.getElementById("hud-plan-box");
+  const hudPlanTitle = document.getElementById("hud-plan-title");
   const hudValPlanPace = document.getElementById("hud-val-plan-pace");
   const activeSec = activeRoute.executionPlan?.sectors?.find(s => currentDist >= s.start_dist_m && currentDist <= s.end_dist_m);
 
-  if (hudPlanBox && hudValPlanPace && activeSec) {
-    const mFloor = Math.floor(activeSec.target_pace_min);
-    const sRound = Math.round((activeSec.target_pace_min % 1) * 60).toString().padStart(2, "0");
-    hudValPlanPace.textContent = `${mFloor}:${sRound} min/mi`;
-    hudPlanBox.title = activeSec.strategy || "Active Sector Strategy";
-    hudPlanBox.classList.remove("hidden");
-  } else if (hudPlanBox) {
-    hudPlanBox.classList.add("hidden");
+  if (hudPlanBox && hudValPlanPace) {
+    if (activeRoute.hasTimestamps && currentPt.paceMinPerMi !== undefined) {
+      const isImp = units === "imperial";
+      const paceVal = isImp ? currentPt.paceMinPerMi : currentPt.paceMinPerKm;
+      const unitLbl = isImp ? "min/mi" : "min/km";
+      const spdVal = isImp ? currentPt.speedMph : currentPt.speedKmh;
+      const spdLbl = isImp ? "mph" : "km/h";
+
+      if (hudPlanTitle) {
+        hudPlanTitle.textContent = `ACTIVITY RUN (${currentPt.paceEmoji || "🏃"} ${currentPt.paceLabel || "STEADY"})`;
+        hudPlanTitle.style.color = currentPt.paceColor || "#34d399";
+      }
+
+      if (currentPt.isStopped) {
+        hudValPlanPace.textContent = "0:00 (⏸️ STOPPED)";
+      } else {
+        hudValPlanPace.textContent = `${formatPaceMinSec(paceVal)} ${unitLbl} • ${(spdVal || 0).toFixed(1)} ${spdLbl}`;
+      }
+
+      hudValPlanPace.style.color = currentPt.paceColor || "#34d399";
+      hudPlanBox.style.background = currentPt.paceBg || "rgba(16, 185, 129, 0.15)";
+      hudPlanBox.style.borderColor = currentPt.paceColor ? `${currentPt.paceColor}66` : "rgba(16, 185, 129, 0.4)";
+
+      const avgPaceVal = isImp ? activeRoute.avgMovingPaceMinMi : activeRoute.avgMovingPaceMinKm;
+      hudPlanBox.title = `Instant Speed: ${(spdVal || 0).toFixed(1)} ${spdLbl}. Activity Average Pace: ${formatPaceMinSec(avgPaceVal)} ${unitLbl}`;
+      hudPlanBox.classList.remove("hidden");
+    } else if (activeSec) {
+      if (hudPlanTitle) {
+        hudPlanTitle.textContent = "RACE PLAN PACE";
+        hudPlanTitle.style.color = "#34d399";
+      }
+      hudValPlanPace.textContent = `${formatPaceMinSec(activeSec.target_pace_min)} min/mi`;
+      hudValPlanPace.style.color = "#34d399";
+      hudPlanBox.style.background = "rgba(16, 185, 129, 0.15)";
+      hudPlanBox.style.borderColor = "rgba(16, 185, 129, 0.4)";
+      hudPlanBox.title = activeSec.strategy || "Active Sector Strategy";
+      hudPlanBox.classList.remove("hidden");
+    } else {
+      hudPlanBox.classList.add("hidden");
+    }
   }
 
   // 8b. Update floating Live Race Plan & Subsegments Tracker HUD Box
@@ -1869,6 +1946,9 @@ async function showPreviewPoiBanner(wpt, currentDist) {
 
 /**
  * Activates camera fly-through playback loops across route coordinates.
+ * When an activity GPX contains timestamps, replay advances by recorded elapsed time scaled by
+ * the selected multiplier (1x..600x) so fast surges, climbs, and stops play back proportionally.
+ * When no timestamps are present, falls back to distance-based constant-speed playback.
  */
 function startPlayback() {
   if (!activeRoute || activeRoute.trackpoints.length < 2) return;
@@ -1878,14 +1958,28 @@ function startPlayback() {
   btnPlayback.title = "Pause Fly-Through";
 
   const pts = activeRoute.trackpoints;
+  const hasTimestamps = !!activeRoute.hasTimestamps;
+  const totalDurationSec = activeRoute.totalDurationSec || pts[pts.length - 1].elapsedSec || 0;
+
   if (lastPausedPoiId) {
     playbackIndex = Math.min(pts.length - 1, Math.floor(playbackIndex) + 1);
   }
-  playbackDistance = pts[Math.floor(playbackIndex)]?.dist_m || 0;
 
-  if (playbackDistance >= activeRoute.totalDistance - 1 && !lastPausedPoiId) {
-    playbackDistance = 0;
-    playbackIndex = 0;
+  if (hasTimestamps) {
+    const currentPt = pts[Math.floor(playbackIndex)];
+    playbackElapsedSec = currentPt?.elapsedSec || 0;
+    playbackDistance = currentPt?.dist_m || 0;
+    if (playbackElapsedSec >= totalDurationSec - 1 && !lastPausedPoiId) {
+      playbackElapsedSec = 0;
+      playbackIndex = 0;
+      playbackDistance = 0;
+    }
+  } else {
+    playbackDistance = pts[Math.floor(playbackIndex)]?.dist_m || 0;
+    if (playbackDistance >= activeRoute.totalDistance - 1 && !lastPausedPoiId) {
+      playbackDistance = 0;
+      playbackIndex = 0;
+    }
   }
 
   lastFrameTime = performance.now();
@@ -1896,14 +1990,26 @@ function startPlayback() {
     const dt = (currentTime - lastFrameTime) / 1000; // seconds
     lastFrameTime = currentTime;
 
-    const speedScale = parseInt(playbackSpeed.value); // 1-10 slider
-    const simSpeed = 20 * speedScale * speedScale; // 20m/s to 2000m/s
-
+    const speedScale = parseInt(playbackSpeed.value, 10); // 1-10 slider
     const prevDist = playbackDistance;
-    playbackDistance += simSpeed * dt;
-    const isAtEnd = playbackDistance >= activeRoute.totalDistance;
-    if (isAtEnd) {
-      playbackDistance = activeRoute.totalDistance;
+
+    if (hasTimestamps) {
+      const replayMultiplier = getPlaybackMultiplier(speedScale);
+      playbackElapsedSec += dt * replayMultiplier;
+      if (playbackElapsedSec >= totalDurationSec) {
+        playbackElapsedSec = totalDurationSec;
+      }
+      const pt = getInterpolatedPointByTime(activeRoute, playbackElapsedSec);
+      if (pt) {
+        playbackDistance = pt.dist_m;
+        playbackIndex = pt.index;
+      }
+    } else {
+      const simSpeed = 20 * speedScale * speedScale; // 20m/s to 2000m/s
+      playbackDistance += simSpeed * dt;
+      if (playbackDistance >= activeRoute.totalDistance) {
+        playbackDistance = activeRoute.totalDistance;
+      }
     }
 
     updatePlaybackFrame();
@@ -1966,10 +2072,14 @@ function startPlayback() {
       return; 
     }
 
-    if (isAtEnd) {
+    const isFinished = hasTimestamps
+      ? (playbackElapsedSec >= totalDurationSec)
+      : (playbackDistance >= activeRoute.totalDistance);
+    if (isFinished) {
       pausePlayback();
       playbackDistance = activeRoute.totalDistance;
       playbackIndex = activeRoute.trackpoints.length - 1;
+      if (hasTimestamps) playbackElapsedSec = totalDurationSec;
       updatePlaybackFrame();
       return;
     }
@@ -1981,9 +2091,15 @@ function startPlayback() {
 }
 
 function updatePlaybackFrame() {
-  const pt = getInterpolatedPoint(playbackDistance);
+  const hasTimestamps = !!activeRoute?.hasTimestamps;
+  const pt = hasTimestamps
+    ? getInterpolatedPointByTime(activeRoute, playbackElapsedSec)
+    : getInterpolatedPoint(playbackDistance);
   if (!pt) return;
 
+  if (hasTimestamps) {
+    playbackDistance = pt.dist_m;
+  }
   playbackIndex = pt.index;
 
   // Calculate dynamic lookahead based on average point spacing (pure-pursuit style)
@@ -3113,10 +3229,38 @@ function processGpxContent(text, filename) {
   if (typeof pausePlayback === "function") pausePlayback();
   playbackDistance = 0;
   playbackIndex = 0;
+  playbackElapsedSec = 0;
   lastPausedPoiIndex = -1;
   if (typeof closePoiDetailDialog === "function") closePoiDetailDialog(false);
 
   if (typeof precomputeRunningMetrics === "function") precomputeRunningMetrics(activeRoute);
+
+  // Configure activity speed color-coding defaults based on whether the track has timestamps
+  const speedColorsCheckbox = document.getElementById("speed-colors-checkbox");
+  const speedToggleContainer = document.getElementById("speed-colors-toggle-container");
+  if (activeRoute && activeRoute.hasTimestamps) {
+    if (speedToggleContainer) speedToggleContainer.classList.remove("hidden");
+    if (speedColorsCheckbox) speedColorsCheckbox.checked = true;
+    // Avoid showing both mutually exclusive color modes checked simultaneously when auto-enabling speed colors
+    if (climbColorsCheckbox) climbColorsCheckbox.checked = false;
+    if (elevationChart) elevationChart.colorCodeSpeed = true;
+    if (mapController) {
+      mapController.colorCodeSpeed = true;
+      mapController.colorCodeClimbs = false;
+    }
+  } else {
+    if (speedToggleContainer) speedToggleContainer.classList.add("hidden");
+    if (speedColorsCheckbox) speedColorsCheckbox.checked = false;
+    const savedClimbColors = localStorage.getItem("pref_climb_colors") === "true";
+    if (climbColorsCheckbox) climbColorsCheckbox.checked = savedClimbColors;
+    if (elevationChart) elevationChart.colorCodeSpeed = false;
+    if (mapController) {
+      mapController.colorCodeSpeed = false;
+      mapController.colorCodeClimbs = savedClimbColors;
+    }
+  }
+
+  updateSpeedLabel(playbackSpeed ? playbackSpeed.value : 5);
 
   const nameDisplay = document.getElementById("course-name-display");
   if (nameDisplay && activeRoute && activeRoute.name) {
@@ -3220,7 +3364,9 @@ function processGpxContent(text, filename) {
 
   if (apiKeyMaps && mapController && mapController.map) {
     try {
-      mapController.drawRoute(activeRoute, climbColorsCheckbox ? climbColorsCheckbox.checked : false);
+      const isClimb = climbColorsCheckbox ? climbColorsCheckbox.checked : false;
+      const isSpeed = speedColorsCheckbox ? speedColorsCheckbox.checked : false;
+      mapController.drawRoute(activeRoute, isClimb, isSpeed);
       mapController.syncToTrackpoint(0, true);
     } catch(e) { console.warn("MapController drawRoute error:", e); }
   }
@@ -3537,6 +3683,40 @@ function setupEventListeners() {
   if (closeImporterBtn && cardImporter) {
     closeImporterBtn.addEventListener("click", () => {
       cardImporter.classList.add("hidden");
+    });
+  }
+
+  const loadDirtyBismarkBtn = document.getElementById("load-dirtybismark-btn");
+  if (loadDirtyBismarkBtn) {
+    loadDirtyBismarkBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      fetch("./samples/dirty-bismark.gpx")
+        .then(res => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.text();
+        })
+        .then(text => {
+          processGpxContent(text, "dirty-bismark.gpx");
+          showToast("Loaded Dirty Bismark Run (Activity with Timestamps)");
+        })
+        .catch(err => showToast("Failed to load: " + err.message));
+    });
+  }
+
+  const loadLeadvilleMarathonBtn = document.getElementById("load-leadville-marathon-btn");
+  if (loadLeadvilleMarathonBtn) {
+    loadLeadvilleMarathonBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      fetch("./samples/LeadvilleMarathon.gpx")
+        .then(res => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.text();
+        })
+        .then(text => {
+          processGpxContent(text, "LeadvilleMarathon.gpx");
+          showToast("Loaded Leadville Marathon Run (Activity with Timestamps)");
+        })
+        .catch(err => showToast("Failed to load: " + err.message));
     });
   }
 
@@ -6348,6 +6528,8 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
     btnPlaybackRewind.addEventListener("click", () => {
       pausePlayback();
       playbackIndex = 0;
+      playbackDistance = 0;
+      playbackElapsedSec = 0;
       lastPausedPoiIndex = -1;
       closePoiDetailDialog(false);
 
@@ -6367,7 +6549,7 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
   if (playbackSpeed) {
     playbackSpeed.addEventListener("input", (e) => {
       const val = e.target.value;
-      speedLabelVal.textContent = val;
+      updateSpeedLabel(val);
       localStorage.setItem("pref_playback_speed", val);
 
       if (isPlaying) {
@@ -6418,14 +6600,49 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
   }
 
   // Color Coding Climbs polyline toggle
+  const speedColorsCheckbox = document.getElementById("speed-colors-checkbox");
   if (climbColorsCheckbox) {
     climbColorsCheckbox.addEventListener("change", (e) => {
       const isChecked = e.target.checked;
       localStorage.setItem("pref_climb_colors", isChecked);
+      // Keep climb-steepness and activity-speed color modes mutually exclusive when turned on
+      if (isChecked && speedColorsCheckbox && speedColorsCheckbox.checked) {
+        speedColorsCheckbox.checked = false;
+        if (elevationChart) {
+          elevationChart.colorCodeSpeed = false;
+          elevationChart.draw();
+        }
+      }
       if (mapController) {
         mapController.colorCodeClimbs = isChecked;
+        const isSpeed = speedColorsCheckbox ? speedColorsCheckbox.checked : false;
+        mapController.colorCodeSpeed = isSpeed;
         if (activeRoute) {
-          mapController.drawRoute(activeRoute, isChecked);
+          mapController.drawRoute(activeRoute, isChecked, isSpeed);
+          mapController.syncToTrackpoint(playbackIndex, false);
+        }
+      }
+    });
+  }
+
+  // Speed / Pace Color Coding Polyline & Chart Toggle
+  if (speedColorsCheckbox) {
+    speedColorsCheckbox.addEventListener("change", (e) => {
+      const isChecked = e.target.checked;
+      if (isChecked && climbColorsCheckbox && climbColorsCheckbox.checked) {
+        climbColorsCheckbox.checked = false;
+        if (mapController) {
+          mapController.colorCodeClimbs = false;
+        }
+      }
+      if (elevationChart) {
+        elevationChart.colorCodeSpeed = isChecked;
+        elevationChart.draw();
+      }
+      if (mapController) {
+        mapController.colorCodeSpeed = isChecked;
+        if (activeRoute) {
+          mapController.drawRoute(activeRoute, climbColorsCheckbox ? climbColorsCheckbox.checked : false, isChecked);
           mapController.syncToTrackpoint(playbackIndex, false);
         }
       }
@@ -6641,6 +6858,9 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
     }
     playbackIndex = closestIdx;
     playbackDistance = targetDist;
+    if (activeRoute?.hasTimestamps) {
+      playbackElapsedSec = activeRoute.trackpoints?.[closestIdx]?.elapsedSec || 0;
+    }
     lastPausedPoiIndex = playbackIndex; // Prevent immediate repeat of trigger
 
     if (mapController) {
@@ -7091,24 +7311,26 @@ function setupKeyboardShortcuts() {
 
       case "[": // Speed down
         if (playbackSpeed) {
-          let currentVal = parseInt(playbackSpeed.value);
+          let currentVal = parseInt(playbackSpeed.value, 10);
           if (currentVal > 1) {
             currentVal--;
             playbackSpeed.value = currentVal;
-            playbackSpeed.dispatchEvent(new Event("change"));
-            showToast(`Playback speed: ${currentVal}x`);
+            playbackSpeed.dispatchEvent(new Event("input"));
+            const displaySpeed = activeRoute?.hasTimestamps ? `${getPlaybackMultiplier(currentVal)}x` : `${currentVal}x`;
+            showToast(`Playback speed: ${displaySpeed}`);
           }
         }
         break;
 
       case "]": // Speed up
         if (playbackSpeed) {
-          let currentVal = parseInt(playbackSpeed.value);
+          let currentVal = parseInt(playbackSpeed.value, 10);
           if (currentVal < 10) {
             currentVal++;
             playbackSpeed.value = currentVal;
-            playbackSpeed.dispatchEvent(new Event("change"));
-            showToast(`Playback speed: ${currentVal}x`);
+            playbackSpeed.dispatchEvent(new Event("input"));
+            const displaySpeed = activeRoute?.hasTimestamps ? `${getPlaybackMultiplier(currentVal)}x` : `${currentVal}x`;
+            showToast(`Playback speed: ${displaySpeed}`);
           }
         }
         break;
@@ -7192,6 +7414,7 @@ function setupKeyboardShortcuts() {
         if (activeRoute) {
           playbackDistance = 0;
           playbackIndex = 0;
+          playbackElapsedSec = 0;
           updatePlaybackFrame();
           if (mapController) {
             mapController.syncToTrackpoint(0, false);
@@ -7205,6 +7428,9 @@ function setupKeyboardShortcuts() {
         if (activeRoute) {
           playbackDistance = activeRoute.totalDistance;
           playbackIndex = activeRoute.trackpoints.length - 1;
+          if (activeRoute.hasTimestamps) {
+            playbackElapsedSec = activeRoute.totalDurationSec || activeRoute.trackpoints[activeRoute.trackpoints.length - 1]?.elapsedSec || 0;
+          }
           updatePlaybackFrame();
           if (mapController) {
             mapController.syncToTrackpoint(activeRoute.trackpoints.length - 1, false);

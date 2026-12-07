@@ -1,6 +1,8 @@
 import { test, describe } from "node:test";
 import assert from "node:assert";
-import { parseGPX, getMetricsForPoint, classifyGradient, computeSectorGradient, calculateWarnings, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, getRunnerProfiles, isDefaultRunnerProfile, DEFAULT_RUNNER_PROFILES, solvePacingTriangle } from "../src/gpx-parser.js";
+import fs from "node:fs";
+import path from "node:path";
+import { parseGPX, getMetricsForPoint, classifyGradient, computeSectorGradient, calculateWarnings, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, getRunnerProfiles, isDefaultRunnerProfile, DEFAULT_RUNNER_PROFILES, solvePacingTriangle, computeActivityTelemetry, classifyActivityPace, getInterpolatedPointByTime } from "../src/gpx-parser.js";
 import { writeGPX } from "../src/gpx-writer.js";
 import { getWeatherConditionStyle, getElapsedHoursAtDistance, getWeatherWindowDetails } from "../src/fetch-weather.js";
 import { parseCalibrationTrack, deriveFatigueDecayLambda, buildEmpiricalProfile } from "../src/empirical-calibration.js";
@@ -872,6 +874,174 @@ describe("GPX Parser & Writer Tests", () => {
       } else {
         globalThis.localStorage = originalLocalStorage;
       }
+    }
+  });
+
+  test("Classify activity pace categories and thresholds", () => {
+    // Average moving speed = 3.0 m/s (~8:56 min/mi)
+    const avgMovingSpeed = 3.0;
+
+    // Fast cruise (>= 120% of avg = 3.6 m/s)
+    const fast = classifyActivityPace(3.8, avgMovingSpeed, "imperial");
+    assert.strictEqual(fast.key, "fast");
+    assert.strictEqual(fast.emoji, "⚡");
+    assert.strictEqual(fast.hex, "#10b981");
+    assert.strictEqual(fast.isStopped, false);
+
+    // Steady pace (80% to 120% of avg = 2.4 - 3.6 m/s)
+    const steady = classifyActivityPace(3.0, avgMovingSpeed, "imperial");
+    assert.strictEqual(steady.key, "steady");
+    assert.strictEqual(steady.emoji, "🏃");
+    assert.strictEqual(steady.hex, "#3b82f6");
+    assert.strictEqual(steady.isStopped, false);
+
+    // Slow / hike (< 80% of avg, but >= 0.3 m/s)
+    const slow = classifyActivityPace(1.5, avgMovingSpeed, "imperial");
+    assert.strictEqual(slow.key, "slow");
+    assert.strictEqual(slow.emoji, "🚶");
+    assert.strictEqual(slow.hex, "#f59e0b");
+    assert.strictEqual(slow.isStopped, false);
+
+    // Stopped / rest (< 0.3 m/s or non-finite)
+    const stopped = classifyActivityPace(0.1, avgMovingSpeed, "imperial");
+    assert.strictEqual(stopped.key, "stopped");
+    assert.strictEqual(stopped.emoji, "⏸️");
+    assert.strictEqual(stopped.hex, "#ef4444");
+    assert.strictEqual(stopped.isStopped, true);
+
+    assert.strictEqual(classifyActivityPace(NaN, avgMovingSpeed).key, "stopped");
+    assert.strictEqual(classifyActivityPace(null, avgMovingSpeed).key, "stopped");
+  });
+
+  test("Activity Telemetry computes smoothed speed, pace, and time breakdowns from synthetic GPX", () => {
+    const activityGpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="TestActivity">
+  <trk>
+    <name>Morning Run</name>
+    <trkseg>
+      <!-- Point 0: Start at t=0s -->
+      <trkpt lat="40.0000" lon="-105.2500"><ele>1600.0</ele><time>2026-08-10T10:00:00Z</time></trkpt>
+      <!-- Point 1: 100m in 20s = 5.0 m/s (Fast) at t=20s -->
+      <trkpt lat="40.0009" lon="-105.2500"><ele>1600.0</ele><time>2026-08-10T10:00:20Z</time></trkpt>
+      <!-- Point 2: 100m in 35s = 2.85 m/s (Steady) at t=55s -->
+      <trkpt lat="40.0018" lon="-105.2500"><ele>1600.0</ele><time>2026-08-10T10:00:55Z</time></trkpt>
+      <!-- Point 3: 20m in 60s = 0.33 m/s (Slow / Hike) at t=115s -->
+      <trkpt lat="40.0020" lon="-105.2500"><ele>1605.0</ele><time>2026-08-10T10:01:55Z</time></trkpt>
+      <!-- Point 4: 0m in 30s = 0 m/s (Stopped) at t=145s -->
+      <trkpt lat="40.0020" lon="-105.2500"><ele>1605.0</ele><time>2026-08-10T10:02:25Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>`;
+
+    const route = parseGPX(activityGpx, "imperial");
+    assert.strictEqual(route.hasTimestamps, true);
+    assert.strictEqual(route.totalDurationSec, 145);
+    assert.ok(route.movingTimeSec > 0);
+    assert.ok(route.stoppedTimeSec >= 30);
+    assert.ok(route.avgMovingSpeedMps > 0);
+    assert.ok(route.avgMovingPaceMinMi > 0);
+
+    const pts = route.trackpoints;
+    assert.strictEqual(pts[0].elapsedSec, 0);
+    assert.strictEqual(pts[4].elapsedSec, 145);
+    assert.strictEqual(pts[4].isStopped, true);
+    assert.strictEqual(pts[4].paceCategory, "stopped");
+
+    // Non-timestamped route must explicitly report hasTimestamps = false
+    const staticRoute = {
+      trackpoints: [
+        { lat: 40.0, lon: -105.25, ele: 1600, dist_m: 0, time: null },
+        { lat: 40.001, lon: -105.25, ele: 1610, dist_m: 111, time: null }
+      ],
+      totalDistance: 111,
+      hasTimestamps: true
+    };
+    computeActivityTelemetry(staticRoute, "imperial");
+    assert.strictEqual(staticRoute.hasTimestamps, false);
+  });
+
+  test("getInterpolatedPointByTime binary searches and smoothly interpolates coordinates and telemetry", () => {
+    // 1. Direct synthetic route verifies exact linear interpolation of lat, lon, ele, dist_m, and index
+    const syntheticRoute = {
+      totalDurationSec: 120,
+      trackpoints: [
+        { lat: 40.0000, lon: -105.2000, ele: 1600.0, dist_m: 0, elapsedSec: 0, grade: 2.0 },
+        { lat: 40.0010, lon: -105.2000, ele: 1620.0, dist_m: 111.0, elapsedSec: 60, grade: 4.0 },
+        { lat: 40.0020, lon: -105.2000, ele: 1640.0, dist_m: 222.0, elapsedSec: 120, grade: 6.0 }
+      ]
+    };
+
+    const pStart = getInterpolatedPointByTime(syntheticRoute, 0);
+    assert.strictEqual(pStart.lat, 40.0000);
+    assert.strictEqual(pStart.ele, 1600.0);
+    assert.strictEqual(pStart.index, 0);
+
+    // Exact midpoint at t=30s (halfway between pt0 and pt1)
+    const pMid = getInterpolatedPointByTime(syntheticRoute, 30);
+    assert.ok(Math.abs(pMid.lat - 40.0005) < 0.00001);
+    assert.ok(Math.abs(pMid.ele - 1610.0) < 0.00001);
+    assert.strictEqual(pMid.index, 0.5);
+
+    // Quarter into second segment at t=75s (15s into pt1->pt2 which is 60s total)
+    const pSeg2 = getInterpolatedPointByTime(syntheticRoute, 75);
+    assert.ok(Math.abs(pSeg2.lat - 40.00125) < 0.00001);
+    assert.ok(Math.abs(pSeg2.ele - 1625.0) < 0.00001);
+    assert.strictEqual(pSeg2.index, 1.25);
+
+    // Beyond max elapsed duration (t=200s, max=120s) clamps to final point
+    const pEnd = getInterpolatedPointByTime(syntheticRoute, 200);
+    assert.strictEqual(pEnd.lat, 40.0020);
+    assert.strictEqual(pEnd.ele, 1640.0);
+    assert.strictEqual(pEnd.index, 2);
+
+    // 2. End-to-end check on GPX parsed via parseGPX
+    const activityGpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="TestActivity">
+  <trk>
+    <name>Replay Interpolation Test</name>
+    <trkseg>
+      <trkpt lat="40.0000" lon="-105.2000"><ele>1600.0</ele><time>2026-08-10T08:00:00Z</time></trkpt>
+      <trkpt lat="40.0010" lon="-105.2000"><ele>1620.0</ele><time>2026-08-10T08:01:00Z</time></trkpt>
+      <trkpt lat="40.0020" lon="-105.2000"><ele>1640.0</ele><time>2026-08-10T08:02:00Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>`;
+    const parsed = parseGPX(activityGpx, "imperial");
+    const parsedMid = getInterpolatedPointByTime(parsed, 30);
+    assert.ok(Math.abs(parsedMid.lat - 40.0005) < 0.00001);
+    assert.strictEqual(parsedMid.index, 0.5);
+    assert.strictEqual(parsedMid.elapsedSec, 30);
+  });
+
+  test("Parses real-world Dirty Bismark and Leadville Marathon activity GPX telemetry", () => {
+    const dirtyBismarkPath = path.resolve("samples/dirty-bismark.gpx");
+    if (fs.existsSync(dirtyBismarkPath)) {
+      const gpxContent = fs.readFileSync(dirtyBismarkPath, "utf-8");
+      const route = parseGPX(gpxContent, "imperial");
+
+      assert.strictEqual(route.hasTimestamps, true);
+      assert.ok(route.totalDurationSec > 3000, "Dirty Bismark total duration should be > 50 mins");
+      assert.ok(route.movingTimeSec > 2500, "Moving time should be > 40 mins");
+      assert.ok(route.timeFastSec > 0, "Should have time spent in fast zone");
+      assert.ok(route.timeSteadySec > 0, "Should have time spent in steady zone");
+      assert.ok(route.timeSlowSec > 0, "Should have time spent in slow zone");
+      assert.ok(route.avgMovingSpeedMps > 0.8 && route.avgMovingSpeedMps < 5.0, "Average speed should be in human running/hiking range");
+
+      // Verify trackpoints have pace categories and colors assigned
+      const samplePt = route.trackpoints[100];
+      assert.ok(["fast", "steady", "slow", "stopped"].includes(samplePt.paceCategory));
+      assert.ok(samplePt.paceColor.startsWith("#"));
+      assert.ok(samplePt.speedMph >= 0);
+    }
+
+    const leadvilleMarathonPath = path.resolve("samples/LeadvilleMarathon.gpx");
+    if (fs.existsSync(leadvilleMarathonPath)) {
+      const gpxContent = fs.readFileSync(leadvilleMarathonPath, "utf-8");
+      const route = parseGPX(gpxContent, "imperial");
+
+      assert.strictEqual(route.hasTimestamps, true);
+      assert.ok(route.totalDurationSec > 0);
+      assert.ok(route.avgMovingSpeedMps > 0.5 && route.avgMovingSpeedMps < 6.0);
     }
   });
 
