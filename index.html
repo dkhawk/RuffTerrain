@@ -71,7 +71,7 @@
           <span id="hud-val-weather" class="hud-metric-value">--°F 🌤️</span>
         </div>
         <div id="hud-plan-box" class="hud-metric highlight hidden" style="background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.4); min-width: 130px;">
-          <span class="hud-metric-label" style="color: #34d399;">RACE PLAN PACE</span>
+          <span id="hud-plan-title" class="hud-metric-label" style="color: #34d399;">RACE PLAN PACE</span>
           <span id="hud-val-plan-pace" class="hud-metric-value" style="color: #34d399; font-weight: bold;">--:-- min/mi</span>
         </div>
       </div>
@@ -232,6 +232,8 @@
           <div style="display: flex; flex-direction: column; gap: 4px; margin-top: 2px;">
             <span style="font-size: 9px; text-transform: uppercase; color: var(--text-muted); font-weight: bold;">Load Sample Route:</span>
             <div style="display: flex; gap: 4px; flex-wrap: wrap;">
+              <button id="load-dirtybismark-btn" class="btn btn-sm btn-accent" style="font-size: 9px; padding: 2px 6px; background: rgba(16, 185, 129, 0.2); border: 1px solid #10b981; color: #34d399;" title="Activity Run with Real Timestamps">🏃 Dirty Bismark Run</button>
+              <button id="load-leadville-marathon-btn" class="btn btn-sm btn-secondary" style="font-size: 9px; padding: 2px 6px;" title="Leadville Marathon Activity Run">🏃 Leadville Marathon</button>
               <button id="load-fitty-btn" class="btn btn-sm btn-primary" style="font-size: 9px; padding: 2px 6px;">Ruff Terrain 50M (Fitty)</button>
               <button id="load-bighorn-btn" class="btn btn-sm btn-secondary" style="font-size: 9px; padding: 2px 6px;">Bighorn 18 (Recovery)</button>
               <button id="load-leadville-btn" class="btn btn-sm btn-secondary" style="font-size: 9px; padding: 2px 6px;">Leadville 52M</button>
@@ -892,10 +894,17 @@
           <button id="btn-playback" class="playback-btn" title="Start Fly-Through">▶</button>
           
           <div class="color-coding-toggle">
-            <label class="checkbox-container">
+            <label class="checkbox-container" title="Color code elevation line and map by climb steepness">
               <input type="checkbox" id="climb-colors-checkbox" />
               <span class="checkmark"></span>
-              Color-code climbs
+              Climbs
+            </label>
+          </div>
+          <div class="color-coding-toggle hidden" id="speed-colors-toggle-container" style="margin-left: 10px;">
+            <label class="checkbox-container" title="Color code elevation line and map by actual activity speed (Fast / Steady / Slow / Stopped)">
+              <input type="checkbox" id="speed-colors-checkbox" />
+              <span class="checkmark"></span>
+              Run Pace / Speed
             </label>
           </div>
           <div class="color-coding-toggle" style="margin-left: 10px;">

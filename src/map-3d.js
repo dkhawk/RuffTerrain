@@ -129,6 +129,7 @@ export class Map3DController {
     this.cameraRange = 1500;
     this.cameraTilt = 65;
     this.colorCodeClimbs = false;
+    this.colorCodeSpeed = false;
     this.isEditLocked = true;
     this.turnRateFactor = 0.015;
 
@@ -301,12 +302,14 @@ export class Map3DController {
    * Renders a route's tracks and waypoints on the 3D map.
    * @param {Object} route Route object parsed by gpx-parser
    * @param {boolean} colorCodeClimbs Override settings to toggle climb color code on/off
+   * @param {boolean} colorCodeSpeed Override settings to toggle activity speed color code on/off
    */
-  async drawRoute(route, colorCodeClimbs = this.colorCodeClimbs) {
+  async drawRoute(route, colorCodeClimbs = this.colorCodeClimbs, colorCodeSpeed = this.colorCodeSpeed) {
     if (!this.map) return;
     this.clear();
     this.activeRoute = route;
     this.colorCodeClimbs = colorCodeClimbs;
+    this.colorCodeSpeed = colorCodeSpeed;
 
     const { Polyline3DElement, Marker3DElement, Marker3DInteractiveElement } = await google.maps.importLibrary("maps3d");
     this.Polyline3DElement = Polyline3DElement;
@@ -375,7 +378,29 @@ export class Map3DController {
       renderPts.push(trackpoints[trackpoints.length - 1]);
     }
 
-    if (colorCodeClimbs) {
+    if (colorCodeSpeed && route.hasTimestamps) {
+      // Color-code 3D route segments by instantaneous activity speed / pace category
+      let currentSegment = [];
+      let currentColor = renderPts[0].paceColor || "#3b82f6";
+
+      for (let i = 0; i < renderPts.length; i++) {
+        const pt = renderPts[i];
+        const ptColor = pt.paceColor || "#3b82f6";
+
+        if (ptColor !== currentColor && currentSegment.length > 0) {
+          currentSegment.push({ lat: pt.lat, lng: pt.lon, altitude: 15 });
+          this.addPolylineSegment(currentSegment, currentColor);
+          currentSegment = [{ lat: pt.lat, lng: pt.lon, altitude: 15 }];
+          currentColor = ptColor;
+        } else {
+          currentSegment.push({ lat: pt.lat, lng: pt.lon, altitude: 15 });
+        }
+      }
+
+      if (currentSegment.length > 0) {
+        this.addPolylineSegment(currentSegment, currentColor);
+      }
+    } else if (colorCodeClimbs) {
       // Smooth grades using a 10-point moving average to filter GPS wiggles.
       const windowSize = 10;
       const smoothedGrades = new Array(renderPts.length);

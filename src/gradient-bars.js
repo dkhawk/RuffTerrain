@@ -77,6 +77,7 @@ export class VerticalTerrainVisualizer {
 
     this.currentGrade = 0;
     this.currentPaceMin = 10.0;
+    this.paceCategory = null;
     this.units = "imperial";
 
     this.setupListeners();
@@ -115,14 +116,18 @@ export class VerticalTerrainVisualizer {
   }
 
   /**
-   * Updates current grade, target pace, and measurement units, then redraws canvases.
+   * Updates current grade, target/activity pace, measurement units, and optional pace category,
+   * then redraws canvases.
    */
-  update(currentGrade, currentPaceMin, units = "imperial") {
+  update(currentGrade, currentPaceMin, units = "imperial", paceCategory = null) {
     if (typeof currentGrade === "number" && !isNaN(currentGrade)) {
       this.currentGrade = currentGrade;
     }
-    if (typeof currentPaceMin === "number" && !isNaN(currentPaceMin) && currentPaceMin > 0) {
+    if (typeof currentPaceMin === "number" && !isNaN(currentPaceMin)) {
       this.currentPaceMin = currentPaceMin;
+    }
+    if (paceCategory !== undefined) {
+      this.paceCategory = paceCategory;
     }
     if (units) this.units = units;
     this.draw();
@@ -223,7 +228,10 @@ export class VerticalTerrainVisualizer {
     ctx.clearRect(0, 0, width, height);
 
     const pace = this.currentPaceMin;
-    const tier = classifyPace(pace, this.units);
+    const isStopped = this.paceCategory === "stopped" || pace >= 50 || pace <= 0;
+    const tier = isStopped
+      ? { label: "STOPPED / REST", hex: "#ef4444", bg: "rgba(239, 68, 68, 0.15)" }
+      : classifyPace(pace, this.units);
 
     const isImperial = this.units === "imperial";
     const minPace = isImperial ? 5.0 : 3.0; // fastest pace displayed at top
@@ -235,10 +243,18 @@ export class VerticalTerrainVisualizer {
 
     // Update retro pace readout
     if (this.paceReadoutEl) {
-      const pFloor = Math.floor(pace);
-      const pSec = Math.round((pace % 1) * 60).toString().padStart(2, "0");
-      this.paceReadoutEl.textContent = `${pFloor}:${pSec}`;
-      this.paceReadoutEl.style.color = tier.hex;
+      if (isStopped) {
+        this.paceReadoutEl.textContent = "0:00 ⏸️";
+        this.paceReadoutEl.style.color = "#ef4444";
+      } else {
+        // Round total seconds first so values near X.999 roll over cleanly to (X+1):00 rather than X:60
+        const totalSecs = Math.round(pace * 60);
+        const pFloor = Math.floor(totalSecs / 60);
+        const pSec = (totalSecs % 60).toString().padStart(2, "0");
+        const emoji = this.paceCategory === "fast" ? " ⚡" : this.paceCategory === "slow" ? " 🚶" : this.paceCategory === "steady" ? " 🏃" : "";
+        this.paceReadoutEl.textContent = `${pFloor}:${pSec}${emoji}`;
+        this.paceReadoutEl.style.color = tier.hex;
+      }
     }
 
     for (let i = 0; i < totalBlocks; i++) {
@@ -249,7 +265,7 @@ export class VerticalTerrainVisualizer {
       const y = height - ((i + 1) * blockHeight) - (i * gapPx);
 
       // Illuminate LED blocks from slowest (bottom) up to current runner pace
-      const isIlluminated = pace <= blockPace;
+      const isIlluminated = !isStopped && pace <= blockPace;
 
       ctx.fillStyle = isIlluminated ? blockTier.hex : blockTier.bg;
       ctx.fillRect(Math.floor(width * 0.1), y, Math.floor(width * 0.8), blockHeight);

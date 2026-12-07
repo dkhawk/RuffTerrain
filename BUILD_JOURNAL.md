@@ -1348,3 +1348,17 @@ This journal records all design decisions, architecture patterns, development st
     *   Added regression tests covering mixed self-closing/paired `<trkpt>`/`<rtept>`/`<wpt>`, attribute quoting/order/namespace collisions/NaN handling, and `profile_14er_hiker` deletion protection + legacy `localStorage` backfill.
     *   Verified 29/29 unit tests passing (`npm test`), production build passing (`npm run build`), linear scaling on 10k–20k self-closing points, and clean `main` worktree.
 
+
+### 🚀 Session 97: Timestamped Activity Replay & Pace/Speed Color-Coding Port
+*   **Goal**: Port uncommitted timestamped activity replay, speed/pace color-coding, and activity sample loaders from the legacy `feature-gradient-bars` worktree onto a clean feature branch off `main` (`feature/activity-replay-and-speed-coloring`).
+*   **Decisions & Rationale (*The Why*)**:
+    *   **Relative Activity Pace Classification (`classifyActivityPace`)**: Rather than hardcoding fixed absolute pace cutoffs that break across differing athlete speeds and terrain steepness, instantaneous speeds are normalized against the activity's `avgMovingSpeedMps` (`>= 120%` Fast Cruise, `80–120%` Steady Pace, `< 80%` Slow / Hike, `< 0.3 m/s` Stopped / Rest).
+    *   **Smoothed Activity Telemetry & Binary-Search Time Replay (`computeActivityTelemetry`, `getInterpolatedPointByTime`)**: Uses a ~10-second lookback window with a 5-point moving average (bypassed when stopped so pauses stay sharp) and monotonic `elapsedSec` clamping so `1x–600x` real-time replay interpolates smoothly while preserving stopped intervals.
+    *   **Preserved Modern `main` Capabilities**: Kept `main`'s PR #24 GPX parser (`createPointTagRegex`, `extractPointData`, `>= 3` elevation smoothing contract, `profile_14er_hiker`), CSV race plan loading, `No Aid Pause`, and `Ruff Terrain 50M (Fitty)` sample route intact while adding `Dirty Bismark Run` and `Leadville Marathon` timestamped activity loaders.
+    *   **Playback & Toggle Synchronization Hardening**: Synchronized `playbackElapsedSec` across chart scrubs, rewind, POI jumps, and `Home`/`End` shortcuts; fixed `[` / `]` keyboard speed shortcuts to trigger the `input` listener and show real-time multipliers; made Climb and Run Pace/Speed color toggles mutually exclusive when enabled; guarded sample fetches on `res.ok`; and prevented `:60` pace formatting rollover.
+*   **Key Actions & Verification**:
+    *   Updated `src/gpx-parser.js`, `src/elevation-chart.js`, `src/gradient-bars.js`, `src/map-3d.js`, `src/main.js`, `index.html`, and `test/gpx.test.js`.
+    *   Ran `npm test` verifying 33/33 unit tests passing (including synthetic & real-world `dirty-bismark.gpx` and `LeadvilleMarathon.gpx` telemetry checks).
+    *   Ran `npm run build` verifying clean Vite production bundle compilation.
+
+---
