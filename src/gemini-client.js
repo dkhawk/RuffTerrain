@@ -138,10 +138,10 @@ CORE HEURISTICS & RULES:
  * @param {Object} currentRoute Context route containing trackpoints and existing waypoints
  * @param {string} apiKey User's Gemini API key
  * @param {Array} chatHistory List of past message objects { role, parts: [{ text }] }
- * @param {string} modelName The model to use (default: models/gemini-2.0-flash)
+ * @param {string} modelName The model to use (default: models/gemini-3.8-flash)
  * @returns {Promise<Object>} The parsed stations JSON output and raw textual explanation
  */
-export async function sendToGemini(userPrompt, currentRoute, apiKey, chatHistory = [], modelName = "models/gemini-2.0-flash", signal = null) {
+export async function sendToGemini(userPrompt, currentRoute, apiKey, chatHistory = [], modelName = "models/gemini-3.8-flash", signal = null) {
   if (!apiKey) {
     throw new Error("Gemini API key is required. Please set it in the Settings panel.");
   }
@@ -293,7 +293,7 @@ export async function fetchAvailableModels(apiKey) {
 /**
  * Sends a waypoint description and coordinates to Gemini to parse into a structured waypoint schema.
  */
-export async function generateWaypointFromDescription(description, coordinate, apiKey, modelName = "models/gemini-2.0-flash", signal = null) {
+export async function generateWaypointFromDescription(description, coordinate, apiKey, modelName = "models/gemini-3.8-flash", signal = null) {
   if (!apiKey) {
     throw new Error("Gemini API key is required. Please set it in the Settings panel.");
   }

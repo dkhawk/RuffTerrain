@@ -567,9 +567,10 @@
               </table>
             </div>
 
-            <div class="poi-edit-controls-row mt-3" style="display: flex; gap: 8px;">
+            <div class="poi-edit-controls-row mt-3" style="display: flex; gap: 8px; flex-wrap: wrap;">
               <button id="poi-dialog-edit-btn" class="btn btn-primary flex-grow-1" style="font-size: 11px; font-weight: bold;">📍 Relocate Waypoint</button>
               <button id="poi-dialog-facets-btn" class="btn btn-primary flex-grow-1" style="font-size: 11px; font-weight: bold; background-color: #10b981;">✏️ Edit Aid Station</button>
+              <button id="poi-dialog-delete-btn" class="btn btn-secondary" style="font-size: 11px; font-weight: bold; background: rgba(239, 68, 68, 0.18); border: 1px solid rgba(239, 68, 68, 0.45); color: #f87171; padding: 0 12px;" title="Delete this waypoint from the course">🗑️ Delete</button>
               <button id="poi-dialog-close-bottom" class="btn btn-secondary" style="font-size: 11px; font-weight: bold; padding: 0 14px;">Close</button>
             </div>
           </div>
@@ -612,13 +613,15 @@
               <div style="display: flex; align-items: center; gap: 6px;">
                 <span style="font-size: 10px; color: var(--text-muted);">Model:</span>
                 <select id="chat-gemini-model" style="background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); color: var(--text-color); border-radius: 4px; font-size: 10px; padding: 2px 6px;">
-                  <option value="models/gemini-2.0-flash">Gemini 2.0 Flash</option>
-                  <option value="models/gemini-1.5-flash">Gemini 1.5 Flash</option>
-                  <option value="models/gemini-2.5-pro">Gemini 2.5 Pro</option>
+                  <option value="models/gemini-3.8-flash">Gemini 3.8 Flash</option>
+                  <option value="models/gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</option>
+                  <option value="models/gemini-3.1-pro-preview">Gemini 3.1 Pro Preview</option>
                 </select>
+                <a href="#" id="chat-fetch-models-link" style="font-size: 9px; color: #60a5fa; text-decoration: none;">Refresh list</a>
               </div>
             </div>
           </div>
+        </div>
 
         <!-- VIEW 6: Weather Forecast Studio View (`#studio-view-weather`) -->
         <div id="studio-view-weather" class="hidden" style="display: flex; flex-direction: column; gap: 8px;">
@@ -867,9 +870,9 @@
         </div>
       </div>
 
-      <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-secondary);">
-        <span id="preview-poi-arrive-time" style="font-weight: 600; color: #f59e0b;">Arrive: --:--</span>
-        <span id="preview-poi-weather-desc" style="font-style: italic;">Forecast loading...</span>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; color: var(--text-secondary);">
+        <span id="preview-poi-cutoff" class="hidden" style="font-weight: 700; color: #f87171; background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.35); padding: 2px 8px; border-radius: 12px;"></span>
+        <span id="preview-poi-weather-desc" style="font-style: italic; margin-left: auto;">Forecast loading...</span>
       </div>
 
       <div id="preview-poi-amenities" style="display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0;">
@@ -888,6 +891,8 @@
 
     <!-- Card 5: Bottom Elevation Scrubber Panel (Bottom Center matching Screenshot 1) -->
     <section id="card-elevation-scrubber" class="glass-card panel-bottom-center hidden">
+      <!-- Docked cursor readout positioned above the profile so hovered telemetry never occludes the elevation curve -->
+      <div id="profile-cursor-readout" class="hidden" style="position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 12px; padding: 4px 12px; border-radius: 999px; background: rgba(12, 17, 28, 0.9); border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(12px); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45); font-size: 11px; font-weight: 600; font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; color: #f8fafc; white-space: nowrap; pointer-events: none; z-index: 20;"></div>
       <header class="card-header horizontal-header">
         <div class="left-controls">
           <button id="btn-playback-rewind" class="playback-secondary-btn" title="Reset Course">⏮</button>
