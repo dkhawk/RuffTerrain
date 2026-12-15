@@ -516,7 +516,7 @@
                 <ul id="poi-timeline-passes-list"></ul>
               </div>
               <div class="poi-services-checklist">
-                <h4 style="font-size: 11px;">Available Amenities:</h4>
+                <h4 id="poi-services-heading" style="font-size: 11px;">Available Amenities:</h4>
                 <div class="poi-icons-row" id="poi-services-icons-row"></div>
               </div>
             </div>
@@ -560,6 +560,7 @@
                     <th>FROM PREV</th>
                     <th>TO NEXT</th>
                     <th>WEATHER</th>
+                    <th>PACER</th>
                     <th>CUT-OFF</th>
                   </tr>
                 </thead>
@@ -1349,7 +1350,7 @@
               </select>
             </div>
             <div style="flex: 1; display: flex; flex-direction: column; gap: 4px;">
-              <label style="font-size: 10px; color: var(--text-muted); font-weight: bold;">TARGET ARRIVAL</label>
+              <label id="facet-arrive-label" style="font-size: 10px; color: var(--text-muted); font-weight: bold;">TARGET ARRIVAL</label>
               <input type="text" id="facet-arrive" placeholder="e.g. 10:45" style="background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.2); color: #fff; padding: 6px 8px; border-radius: 6px; font-size: 12px; text-align: center;" />
             </div>
           </div>
@@ -1375,11 +1376,19 @@
               <label style="display: flex; align-items: center; gap: 4px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.15); padding: 4px 8px; border-radius: 12px; cursor: pointer; font-size: 11px;">
                 <input type="checkbox" id="facet-acc-crew" /> 🚗 Crew Access
               </label>
+              <label id="facet-acc-pacer-label" style="display: flex; align-items: center; gap: 4px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.15); padding: 4px 8px; border-radius: 12px; cursor: pointer; font-size: 11px;">
+                <input type="checkbox" id="facet-acc-pacer" /> 🏃 Pacer Exchange
+              </label>
             </div>
           </div>
 
+          <div id="facet-pass-pacer-section" class="hidden">
+            <label style="font-size: 10px; color: var(--text-muted); font-weight: bold; margin-bottom: 4px; display: block;">PACER ACCESS BY VISIT</label>
+            <div id="facet-pass-pacer-list" style="display: flex; gap: 6px; flex-wrap: wrap;"></div>
+          </div>
+
           <div style="display: flex; flex-direction: column; gap: 4px;">
-            <label style="font-size: 10px; color: var(--text-muted); font-weight: bold;">RUNNER NOTES / STRETCH STRATEGY</label>
+            <label id="facet-notes-label" style="font-size: 10px; color: var(--text-muted); font-weight: bold;">RUNNER NOTES / STRETCH STRATEGY</label>
             <textarea id="facet-notes" rows="3" placeholder="Execution instructions, reminders, drop bag checklist..." style="resize: none; background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.2); color: #fff; padding: 8px; border-radius: 6px; font-size: 12px;"></textarea>
           </div>
 

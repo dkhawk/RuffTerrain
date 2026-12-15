@@ -2,11 +2,13 @@ import { test, describe } from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
 import path from "node:path";
-import { parseGPX, parseKML, getMetricsForPoint, classifyGradient, computeSectorGradient, calculateWarnings, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, getRunnerProfiles, isDefaultRunnerProfile, DEFAULT_RUNNER_PROFILES, solvePacingTriangle, computeActivityTelemetry, classifyActivityPace, getInterpolatedPointByTime, decodeXmlText, detectWaypointPasses, flattenWaypointPasses, recalculateRouteMetrics } from "../src/gpx-parser.js";
+import { parseGPX, parseKML, getMetricsForPoint, classifyGradient, computeSectorGradient, calculateWarnings, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, getRunnerProfiles, isDefaultRunnerProfile, DEFAULT_RUNNER_PROFILES, solvePacingTriangle, computeActivityTelemetry, classifyActivityPace, getInterpolatedPointByTime, decodeXmlText, detectWaypointPasses, flattenWaypointPasses, recalculateRouteMetrics, isPacerAllowedForPass, syncStationPacerAccessibility, reconcileCourse, serializeGPX } from "../src/gpx-parser.js";
 import { writeGPX } from "../src/gpx-writer.js";
+import { GEMINI_RESPONSE_SCHEMA } from "../src/gemini-client.js";
 import { getWeatherConditionStyle, getElapsedHoursAtDistance, getWeatherWindowDetails } from "../src/fetch-weather.js";
 import { parseCalibrationTrack, deriveFatigueDecayLambda, buildEmpiricalProfile } from "../src/empirical-calibration.js";
 import { classifyPace } from "../src/gradient-bars.js";
+import { Map3DController, computeSwoopCameraRange, computeRangeScaledSpeed, slerpHeading, SWOOP_MIN_RANGE_M, SWOOP_MAX_RANGE_M, DEFAULT_SWOOP_RAMP_DIST_M, SWOOP_SPEED_REF_RANGE_M, METERS_PER_FOOT } from "../src/map-3d.js";
 
 describe("GPX Parser & Writer Tests", () => {
   
@@ -1281,6 +1283,208 @@ describe("GPX Parser & Writer Tests", () => {
     assert.strictEqual(springRt.extensions.station.passes[0].pacer_allowed, false);
     assert.strictEqual(springRt.extensions.station.passes[1].pacer_allowed, true);
     assert.strictEqual(springRt.extensions.station.passes[1].stretch_strategy, spring.extensions.station.passes[1].stretch_strategy);
+  });
+
+  test("computeSwoopCameraRange swoops smoothly between 3,000 ft and 20,000 ft around paused aid stations", () => {
+    assert.ok(Math.abs(SWOOP_MIN_RANGE_M - 3000 * METERS_PER_FOOT) < 1e-6);
+    assert.ok(Math.abs(SWOOP_MAX_RANGE_M - 20000 * METERS_PER_FOOT) < 1e-6);
+
+    const stops = [0, 15000, 30000];
+    const ramp = DEFAULT_SWOOP_RAMP_DIST_M; // 2400 m
+
+    // Exact 3,000 ft at start, intermediate aid station, and finish
+    assert.strictEqual(computeSwoopCameraRange(0, { pauseDistancesM: stops }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(15000, { pauseDistancesM: stops }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(30000, { pauseDistancesM: stops }), SWOOP_MIN_RANGE_M);
+
+    // Exact 20,000 ft throughout cruise portion
+    assert.strictEqual(computeSwoopCameraRange(ramp, { pauseDistancesM: stops }), SWOOP_MAX_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(7500, { pauseDistancesM: stops }), SWOOP_MAX_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(15000 - ramp, { pauseDistancesM: stops }), SWOOP_MAX_RANGE_M);
+
+    // S-curve properties: gentle initial slope, steepest at midpoint, gentle flare into cruise
+    const r0 = computeSwoopCameraRange(0, { pauseDistancesM: stops });
+    const rStart = computeSwoopCameraRange(240, { pauseDistancesM: stops });
+    const rMidBefore = computeSwoopCameraRange(1080, { pauseDistancesM: stops });
+    const rMid = computeSwoopCameraRange(1200, { pauseDistancesM: stops });
+    const rMidAfter = computeSwoopCameraRange(1320, { pauseDistancesM: stops });
+    const rEndBefore = computeSwoopCameraRange(2160, { pauseDistancesM: stops });
+    const rEnd = computeSwoopCameraRange(2400, { pauseDistancesM: stops });
+
+    assert.ok(Math.abs(rMid - (SWOOP_MIN_RANGE_M + SWOOP_MAX_RANGE_M) / 2) < 1e-6);
+    const slopeStart = rStart - r0;
+    const slopeMid = rMidAfter - rMidBefore;
+    const slopeEnd = rEnd - rEndBefore;
+    assert.ok(slopeStart > 0 && slopeStart < slopeMid * 0.25, "Ramp-up should start gently");
+    assert.ok(slopeEnd > 0 && slopeEnd < slopeMid * 0.25, "Transition into 20,000 ft should flare smoothly");
+
+    // Exact mirror-image swoop-in approaching next stop
+    const out600 = computeSwoopCameraRange(600, { pauseDistancesM: stops });
+    const in600 = computeSwoopCameraRange(15000 - 600, { pauseDistancesM: stops });
+    assert.ok(Math.abs(out600 - in600) < 1e-6);
+
+    // When not pausing at stops ("No Aid Pause"), swoop out once and hold 20,000 ft past intermediate stations
+    assert.strictEqual(computeSwoopCameraRange(0, { pauseDistancesM: stops, willPauseAtStops: false, departureDistM: 0 }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(15000, { pauseDistancesM: stops, willPauseAtStops: false, departureDistM: 0 }), SWOOP_MAX_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(7500, { pauseDistancesM: stops, willPauseAtStops: false, departureDistM: null }), SWOOP_MAX_RANGE_M);
+
+    // Short leg (< rampDistM): symmetric, 3,000 ft at both ends, scaled peak height below 20,000 ft
+    const shortStops = [0, 1200];
+    const shortMid = computeSwoopCameraRange(600, { pauseDistancesM: shortStops });
+    assert.strictEqual(computeSwoopCameraRange(0, { pauseDistancesM: shortStops }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(1200, { pauseDistancesM: shortStops }), SWOOP_MIN_RANGE_M);
+    assert.ok(Math.abs(shortMid - (SWOOP_MIN_RANGE_M + (SWOOP_MAX_RANGE_M - SWOOP_MIN_RANGE_M) * 0.5)) < 1e-6);
+  });
+
+  test("Map3DController smoothly aligns heading on departure (180-deg turnaround & 360 wrap) and updates swoop range", () => {
+    // Shortest-arc wrap check
+    const wrapped = slerpHeading(350, 10, 0.5);
+    assert.ok(Math.abs(wrapped - 0) < 1e-6 || Math.abs(wrapped - 360) < 1e-6);
+
+    let stopAnimCalls = 0;
+    const ctrl = new Map3DController({});
+    ctrl.map = {
+      center: { lat: 37.77, lng: -107.35, altitude: 0 },
+      heading: 180,
+      range: SWOOP_MIN_RANGE_M,
+      tilt: 65,
+      stopCameraAnimation() { stopAnimCalls++; },
+    };
+    ctrl.activeRoute = { avgSpacing: 15, trackpoints: [] };
+
+    // Sea-level departure with 180-degree turnaround (180 -> 0)
+    const pt = { index: 0, lat: 37.77, lon: -107.35, ele: 0 };
+    ctrl.prepareForDeparture(pt, 0, SWOOP_MIN_RANGE_M);
+    assert.strictEqual(stopAnimCalls, 1);
+
+    // Step 1 frame (1/60s): should begin turning smoothly, not snap instantly to 0
+    ctrl.updateCamera(pt, 0, 5, { targetRange: SWOOP_MAX_RANGE_M, dt: 1 / 60 });
+    const diffAfter1Frame = Math.min(ctrl.map.heading, 360 - ctrl.map.heading);
+    assert.ok(diffAfter1Frame > 140 && diffAfter1Frame < 175, `Expected smooth initial turn, got heading=${ctrl.map.heading}`);
+
+    // Step 1.5s total: heading should align closely with 0 deg departure direction and range should approach 20,000 ft
+    for (let i = 0; i < 89; i++) {
+      ctrl.updateCamera(pt, 0, 5, { targetRange: SWOOP_MAX_RANGE_M, dt: 1 / 60 });
+    }
+    const diffAfter1500ms = Math.min(ctrl.map.heading, 360 - ctrl.map.heading);
+    assert.ok(diffAfter1500ms < 8, `Expected departure alignment within 8 deg, got diff=${diffAfter1500ms}`);
+    assert.ok(Math.abs(ctrl.map.range - SWOOP_MAX_RANGE_M) < 50, `Expected range near 20,000 ft, got ${ctrl.map.range}`);
+    assert.ok(ctrl.headingAlignRemainingSec < 1e-12, `Expected alignment timer elapsed, got ${ctrl.headingAlignRemainingSec}`);
+  });
+
+  test("computeRangeScaledSpeed scales linearly with camera range and clamps extremes safely", () => {
+    const base = 500;
+    assert.strictEqual(computeRangeScaledSpeed(base, SWOOP_SPEED_REF_RANGE_M), 500);
+
+    const atClose = computeRangeScaledSpeed(base, SWOOP_MIN_RANGE_M);
+    const atCruise = computeRangeScaledSpeed(base, SWOOP_MAX_RANGE_M);
+    assert.ok(atClose < base, "Speed should slow down when zoomed in to 3,000 ft");
+    assert.ok(atCruise > base, "Speed should increase when zoomed out to 20,000 ft");
+    assert.ok(Math.abs(atCruise / atClose - 20000 / 3000) < 1e-9, "Speed ratio should match range ratio");
+
+    // Clamping and invalid inputs
+    assert.strictEqual(computeRangeScaledSpeed(base, 1), base * 0.2);
+    assert.strictEqual(computeRangeScaledSpeed(base, 1e6), base * 8.0);
+    assert.strictEqual(computeRangeScaledSpeed(base, 0), base);
+    assert.strictEqual(computeRangeScaledSpeed(base, NaN), base);
+    assert.strictEqual(computeRangeScaledSpeed(0, SWOOP_MAX_RANGE_M), 0);
+  });
+
+  test("Per-pass pacer resolution, sync, reconciliation, serialization, and Gemini schema support second-visit-only rules", () => {
+    // 1. Explicit per-pass booleans override station-level accessibility; omitted passes inherit it
+    const wpt = {
+      extensions: {
+        station: {
+          accessibility: { pacer_allowed: true },
+          passes: [
+            { num: 1, dist_m: 10000, label: "Outbound", pacer_allowed: false },
+            { num: 2, dist_m: 40000, label: "Inbound", pacer_allowed: true },
+          ],
+        },
+      },
+    };
+    assert.strictEqual(isPacerAllowedForPass(wpt, wpt.extensions.station.passes[0]), false);
+    assert.strictEqual(isPacerAllowedForPass(wpt, wpt.extensions.station.passes[1]), true);
+    assert.strictEqual(isPacerAllowedForPass(wpt, { num: 3, dist_m: 50000 }), true);
+
+    // 2. syncStationPacerAccessibility materializes omitted sibling defaults before flipping station-level true
+    const partialStation = {
+      accessibility: { pacer_allowed: false },
+      passes: [
+        { num: 1, dist_m: 10000 },
+        { num: 2, dist_m: 40000, pacer_allowed: true },
+      ],
+    };
+    syncStationPacerAccessibility(partialStation);
+    assert.strictEqual(partialStation.passes[0].pacer_allowed, false);
+    assert.strictEqual(partialStation.passes[1].pacer_allowed, true);
+    assert.strictEqual(partialStation.accessibility.pacer_allowed, true);
+
+    // All-false passes clear station-level summary; legacy stations without per-pass flags stay intact
+    partialStation.passes[1].pacer_allowed = false;
+    syncStationPacerAccessibility(partialStation);
+    assert.strictEqual(partialStation.accessibility.pacer_allowed, false);
+
+    const legacyStation = { accessibility: { pacer_allowed: true }, passes: [{ num: 1, dist_m: 1000 }] };
+    syncStationPacerAccessibility(legacyStation);
+    assert.strictEqual(legacyStation.passes[0].pacer_allowed, undefined);
+    assert.strictEqual(legacyStation.accessibility.pacer_allowed, true);
+
+    // 3. flattenWaypointPasses reflects Creede 100 Spring Creek outbound=false, inbound=true
+    const creede = parseGPX(fs.readFileSync(path.resolve("samples/Creede_100_Enhanced.gpx"), "utf-8"), "imperial");
+    const flatCreede = flattenWaypointPasses(creede);
+    const as2 = flatCreede.find((e) => e.label === "AS #2 Outbound");
+    const as8 = flatCreede.find((e) => e.label === "AS #8 Inbound");
+    assert.strictEqual(as2.pacer_allowed, false);
+    assert.strictEqual(as8.pacer_allowed, true);
+
+    // 4. reconcileCourse preserves per-pass pacer_allowed across dedup, unsorted input, and coordinate_override
+    const outAndBackTrack = [];
+    const latStep = 0.005; // ~556 m per step
+    for (let i = 0; i <= 10; i++) outAndBackTrack.push({ lat: 38.0 + i * latStep, lon: -107.0, ele: 3000 });
+    for (let i = 9; i >= 0; i--) outAndBackTrack.push({ lat: 38.0 + i * latStep, lon: -107.0, ele: 3000 });
+    const mockRoute = { name: "OutAndBack", trackpoints: outAndBackTrack, waypoints: [], warnings: [] };
+    recalculateRouteMetrics(mockRoute);
+
+    reconcileCourse(mockRoute, {
+      stations: [
+        {
+          id: "mid-aid",
+          name: "Mid Aid",
+          type: "segmenting",
+          subtype: "aid_station",
+          coordinate_override: { lat: 38.0 + 3 * latStep, lon: -107.0 },
+          accessibility: { crew_allowed: true, pacer_allowed: false },
+          passes: [
+            { num: 2, dist_m: 9400, label: "Inbound", pacer_allowed: true, stretch_strategy: "Pick up pacer" },
+            { num: 1, dist_m: 1670, label: "Outbound" },
+            { num: 1, dist_m: 1672, pacer_allowed: false, stretch_strategy: "No pacer yet" },
+          ],
+        },
+      ],
+    }, "imperial");
+
+    const midWpt = mockRoute.waypoints.find((w) => w.id === "mid-aid");
+    assert.ok(midWpt, "Reconciled station should exist");
+    assert.strictEqual(midWpt.extensions.station.passes.length, 2);
+    assert.strictEqual(midWpt.extensions.station.passes[0].pacer_allowed, false);
+    assert.strictEqual(midWpt.extensions.station.passes[0].stretch_strategy, "No pacer yet");
+    assert.strictEqual(midWpt.extensions.station.passes[1].pacer_allowed, true);
+    assert.strictEqual(midWpt.extensions.station.passes[1].stretch_strategy, "Pick up pacer");
+    assert.strictEqual(midWpt.extensions.station.accessibility.pacer_allowed, true);
+
+    // 5. serializeGPX preserves per-pass pacer_allowed and stretch_strategy
+    const reparsed = parseGPX(serializeGPX(mockRoute), "imperial");
+    const midReparsed = reparsed.waypoints.find((w) => w.id === "mid-aid");
+    assert.strictEqual(midReparsed.extensions.station.passes[0].pacer_allowed, false);
+    assert.strictEqual(midReparsed.extensions.station.passes[1].pacer_allowed, true);
+    assert.strictEqual(midReparsed.extensions.station.passes[1].stretch_strategy, "Pick up pacer");
+
+    // 6. Gemini response schema supports per-pass pacer_allowed
+    assert.deepStrictEqual(
+      GEMINI_RESPONSE_SCHEMA.properties.stations.items.properties.passes.items.properties.pacer_allowed,
+      { type: "BOOLEAN" }
+    );
   });
 
 });

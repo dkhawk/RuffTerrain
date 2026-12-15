@@ -15,7 +15,7 @@
  */
 
 // Key schema for Gemini output formatting
-const GEMINI_RESPONSE_SCHEMA = {
+export const GEMINI_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
     stations: {
@@ -44,7 +44,8 @@ const GEMINI_RESPONSE_SCHEMA = {
                 dist_m: { type: "NUMBER" },
                 label: { type: "STRING" },
                 cutoff_clock: { type: "STRING" },
-                cutoff_elapsed: { type: "STRING" }
+                cutoff_elapsed: { type: "STRING" },
+                pacer_allowed: { type: "BOOLEAN" }
               },
               required: ["num", "dist_m"]
             }
@@ -111,6 +112,7 @@ CORE HEURISTICS & RULES:
 5. METADATA & CUSTOM ICONS CLASSIFICATION:
    - Classify each location as type "segmenting" (major aid station that divides the course) or "informational" (a water source, summit, view, or landmark).
    - Map text services to Boolean flags (water, food, toilets, medical, sleep_area).
+   - For multi-pass stations where pacer rules differ by visit (for example, allowed on the inbound/second visit only), set "pacer_allowed" explicitly (true or false) on EVERY entry in "passes" rather than only on "accessibility.pacer_allowed".
    - Assign subtype correctly:
      - "aid_station"
      - "water_source"
@@ -163,7 +165,9 @@ export async function sendToGemini(userPrompt, currentRoute, apiKey, chatHistory
       ele: w.ele,
       type: w.extensions?.station?.type || "informational",
       subtype: w.extensions?.station?.subtype || null,
-      passes: w.extensions?.station?.passes || []
+      passes: w.extensions?.station?.passes || [],
+      accessibility: w.extensions?.station?.accessibility || null,
+      services: w.extensions?.station?.services || null
     }))
   } : null;
 

@@ -889,6 +889,7 @@ export function flattenWaypointPasses(route) {
           cutoff_clock: pass.cutoff_clock || null,
           cutoff_elapsed: pass.cutoff_elapsed || null,
           stretch_strategy: pass.stretch_strategy || "",
+          pacer_allowed: isPacerAllowedForPass(wpt, pass),
         });
       });
     } else {
@@ -908,12 +909,53 @@ export function flattenWaypointPasses(route) {
         cutoff_clock: null,
         cutoff_elapsed: null,
         stretch_strategy: "",
+        pacer_allowed: isPacerAllowedForPass(wpt, null),
       });
     }
   });
 
   entries.sort((a, b) => a.dist_m - b.dist_m);
   return entries;
+}
+
+/**
+ * Resolves whether a pacer is allowed on a specific visit to a waypoint.
+ * An explicit boolean `pacer_allowed` on the pass overrides the station-level
+ * accessibility flag so out-and-back and multi-loop stations can permit pacers
+ * on one visit (such as the inbound pass) without enabling every visit.
+ *
+ * @param {Object} wpt Waypoint object
+ * @param {Object|null} [pass=null] Specific pass entry from `station.passes`
+ * @returns {boolean} True when pacers are allowed on that visit
+ */
+export function isPacerAllowedForPass(wpt, pass = null) {
+  if (pass && typeof pass.pacer_allowed === "boolean") {
+    return pass.pacer_allowed;
+  }
+  return Boolean(wpt?.extensions?.station?.accessibility?.pacer_allowed);
+}
+
+/**
+ * Synchronizes `station.accessibility.pacer_allowed` with explicit per-pass
+ * `pacer_allowed` flags whenever at least one pass declares one.
+ * Omitted sibling passes first inherit the prior station-level flag so raising
+ * the station summary to true does not silently enable visits that disallowed
+ * pacers. Legacy stations without per-pass flags are left untouched.
+ *
+ * @param {Object} station Station extension object
+ */
+export function syncStationPacerAccessibility(station) {
+  if (!station || !Array.isArray(station.passes) || station.passes.length === 0) return;
+  const hasExplicitPassFlag = station.passes.some((p) => typeof p?.pacer_allowed === "boolean");
+  if (!hasExplicitPassFlag) return;
+  if (!station.accessibility) station.accessibility = {};
+  const priorStationDefault = Boolean(station.accessibility.pacer_allowed);
+  station.passes.forEach((p) => {
+    if (p && typeof p.pacer_allowed !== "boolean") {
+      p.pacer_allowed = priorStationDefault;
+    }
+  });
+  station.accessibility.pacer_allowed = station.passes.some((p) => p?.pacer_allowed === true);
 }
 
 /**
@@ -2143,11 +2185,17 @@ export function reconcileCourse(route, extractionPayload, units = "imperial", no
         (up) => up.num === p.num && Math.abs(up.dist_m - p.dist_m) < 10
       );
       if (!duplicate) {
-        uniquePasses.push(p);
+        uniquePasses.push({ ...p });
       } else {
         if (!duplicate.label && p.label) duplicate.label = p.label;
         if (!duplicate.cutoff_clock && p.cutoff_clock) duplicate.cutoff_clock = p.cutoff_clock;
         if (!duplicate.cutoff_elapsed && p.cutoff_elapsed) duplicate.cutoff_elapsed = p.cutoff_elapsed;
+        if (typeof duplicate.pacer_allowed !== "boolean" && typeof p.pacer_allowed === "boolean") {
+          duplicate.pacer_allowed = p.pacer_allowed;
+        }
+        if (!duplicate.stretch_strategy && p.stretch_strategy) {
+          duplicate.stretch_strategy = p.stretch_strategy;
+        }
       }
     });
     passes = uniquePasses;
@@ -2175,15 +2223,24 @@ export function reconcileCourse(route, extractionPayload, units = "imperial", no
         const nameLower = (name || "").toLowerCase();
         const isStart = nameLower.includes("start");
         const isFinish = nameLower.includes("finish") || /\bend\b/.test(nameLower);
+        const sourcePasses = passes;
         passes = mergedPasses.map((mp, index) => {
-          const originalPass = station.passes?.[index];
-          return {
+          const originalPass =
+            sourcePasses.find((p) => p.num === index + 1) || sourcePasses[index];
+          const builtPass = {
             num: index + 1,
             dist_m: mp.dist_m,
             label: originalPass?.label || buildDefaultPassLabel(index, mergedPasses.length, isStart, isFinish),
             cutoff_clock: originalPass?.cutoff_clock || null,
             cutoff_elapsed: originalPass?.cutoff_elapsed || null
           };
+          if (typeof originalPass?.pacer_allowed === "boolean") {
+            builtPass.pacer_allowed = originalPass.pacer_allowed;
+          }
+          if (originalPass?.stretch_strategy) {
+            builtPass.stretch_strategy = originalPass.stretch_strategy;
+          }
+          return builtPass;
         });
         closestIdx = mergedPasses[0].idx;
       }
@@ -2268,17 +2325,17 @@ export function reconcileCourse(route, extractionPayload, units = "imperial", no
     const desc = descParts.join(" | ");
 
     // Build standard extension dictionary format
-    const customExtension = {
-      station: {
-        id: stationId,
-        type,
-        subtype,
-        passes,
-        accessibility: station.accessibility || {},
-        services: station.services || {},
-        navigation_alert: station.navigation_alert || null,
-      },
+    const reconciledStation = {
+      id: stationId,
+      type,
+      subtype,
+      passes,
+      accessibility: { ...(station.accessibility || {}) },
+      services: { ...(station.services || {}) },
+      navigation_alert: station.navigation_alert || null,
     };
+    syncStationPacerAccessibility(reconciledStation);
+    const customExtension = { station: reconciledStation };
 
     // Remove old waypoint with same ID if exists to prevent duplicate addition
     const existingIndex = updatedWaypoints.findIndex((w) => w.id === stationId);
@@ -2461,7 +2518,7 @@ export function serializeGPX(route) {
       if (passes.length > 0) {
         xml += `        <ca:passes>\n`;
         passes.forEach((p) => {
-          xml += `          <ca:pass num="${p.num}" dist_m="${p.dist_m.toFixed(1)}"${p.label ? ` label="${escapeXml(p.label)}"` : ""}${p.cutoff_clock ? ` cutoff_clock="${escapeXml(p.cutoff_clock)}"` : ""}${p.cutoff_elapsed ? ` cutoff_elapsed="${escapeXml(p.cutoff_elapsed)}"` : ""}/>\n`;
+          xml += `          <ca:pass num="${p.num}" dist_m="${p.dist_m.toFixed(1)}"${p.label ? ` label="${escapeXml(p.label)}"` : ""}${p.cutoff_clock ? ` cutoff_clock="${escapeXml(p.cutoff_clock)}"` : ""}${p.cutoff_elapsed ? ` cutoff_elapsed="${escapeXml(p.cutoff_elapsed)}"` : ""}${p.stretch_strategy ? ` stretch_strategy="${escapeXml(p.stretch_strategy)}"` : ""}${typeof p.pacer_allowed === "boolean" ? ` pacer_allowed="${p.pacer_allowed}"` : ""}/>\n`;
         });
         xml += `        </ca:passes>\n`;
       }
