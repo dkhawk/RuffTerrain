@@ -15,7 +15,7 @@
  */
 
 // Key schema for Gemini output formatting
-const GEMINI_RESPONSE_SCHEMA = {
+export const GEMINI_RESPONSE_SCHEMA = {
   type: "OBJECT",
   properties: {
     stations: {
@@ -44,7 +44,8 @@ const GEMINI_RESPONSE_SCHEMA = {
                 dist_m: { type: "NUMBER" },
                 label: { type: "STRING" },
                 cutoff_clock: { type: "STRING" },
-                cutoff_elapsed: { type: "STRING" }
+                cutoff_elapsed: { type: "STRING" },
+                pacer_allowed: { type: "BOOLEAN" }
               },
               required: ["num", "dist_m"]
             }
@@ -111,6 +112,7 @@ CORE HEURISTICS & RULES:
 5. METADATA & CUSTOM ICONS CLASSIFICATION:
    - Classify each location as type "segmenting" (major aid station that divides the course) or "informational" (a water source, summit, view, or landmark).
    - Map text services to Boolean flags (water, food, toilets, medical, sleep_area).
+   - For multi-pass stations where pacer rules differ by visit (for example, allowed on the inbound/second visit only), set "pacer_allowed" explicitly (true or false) on EVERY entry in "passes" rather than only on "accessibility.pacer_allowed".
    - Assign subtype correctly:
      - "aid_station"
      - "water_source"
@@ -138,10 +140,10 @@ CORE HEURISTICS & RULES:
  * @param {Object} currentRoute Context route containing trackpoints and existing waypoints
  * @param {string} apiKey User's Gemini API key
  * @param {Array} chatHistory List of past message objects { role, parts: [{ text }] }
- * @param {string} modelName The model to use (default: models/gemini-2.0-flash)
+ * @param {string} modelName The model to use (default: models/gemini-3.8-flash)
  * @returns {Promise<Object>} The parsed stations JSON output and raw textual explanation
  */
-export async function sendToGemini(userPrompt, currentRoute, apiKey, chatHistory = [], modelName = "models/gemini-2.0-flash", signal = null) {
+export async function sendToGemini(userPrompt, currentRoute, apiKey, chatHistory = [], modelName = "models/gemini-3.8-flash", signal = null) {
   if (!apiKey) {
     throw new Error("Gemini API key is required. Please set it in the Settings panel.");
   }
@@ -163,7 +165,9 @@ export async function sendToGemini(userPrompt, currentRoute, apiKey, chatHistory
       ele: w.ele,
       type: w.extensions?.station?.type || "informational",
       subtype: w.extensions?.station?.subtype || null,
-      passes: w.extensions?.station?.passes || []
+      passes: w.extensions?.station?.passes || [],
+      accessibility: w.extensions?.station?.accessibility || null,
+      services: w.extensions?.station?.services || null
     }))
   } : null;
 
@@ -293,7 +297,7 @@ export async function fetchAvailableModels(apiKey) {
 /**
  * Sends a waypoint description and coordinates to Gemini to parse into a structured waypoint schema.
  */
-export async function generateWaypointFromDescription(description, coordinate, apiKey, modelName = "models/gemini-2.0-flash", signal = null) {
+export async function generateWaypointFromDescription(description, coordinate, apiKey, modelName = "models/gemini-3.8-flash", signal = null) {
   if (!apiKey) {
     throw new Error("Gemini API key is required. Please set it in the Settings panel.");
   }

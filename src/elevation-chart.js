@@ -51,6 +51,7 @@ export class ElevationChart {
     const gReadout = document.getElementById("vertical-grade-readout");
     const pReadout = document.getElementById("vertical-pace-readout");
     this.terrainVisualizer = new VerticalTerrainVisualizer(gCanvas, pCanvas, gReadout, pReadout);
+    this.cursorReadoutEl = document.getElementById("profile-cursor-readout");
 
     this.setupListeners();
   }
@@ -147,6 +148,8 @@ export class ElevationChart {
                 ...wpt,
                 dist_m: pt.dist_m,
                 ele: pt.ele,
+                cutoff_clock: pass.cutoff_clock || null,
+                cutoff_elapsed: pass.cutoff_elapsed || null,
                 name: pass.label ? `${wpt.name} (${pass.label})` : (passes.length > 1 ? `${wpt.name} (P${pass.num})` : wpt.name)
               };
             }
@@ -187,6 +190,10 @@ export class ElevationChart {
             this.onScrub(closestIdx, false); // false = scrub move (not click locking)
           }
         }
+      } else if (this.hoverIdx !== -1 || this.hoverWaypoint !== null) {
+        this.hoverIdx = -1;
+        this.hoverWaypoint = null;
+        this.draw();
       }
     };
 
@@ -531,69 +538,19 @@ export class ElevationChart {
       ctx.lineTo(hx, this.padding.top + this.chartHeight);
       ctx.stroke();
 
-      // Focal dot
+      // Focal dot (keep tooltip off the canvas in #profile-cursor-readout so the
+      // surrounding elevation profile remains completely unobstructed)
       ctx.beginPath();
-      ctx.arc(hx, hy, 7, 0, 2 * Math.PI);
+      ctx.arc(hx, hy, 6, 0, 2 * Math.PI);
       ctx.fillStyle = hoverPt.paceColor || "#ffffff";
       ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
       ctx.shadowBlur = 4;
       ctx.fill();
       ctx.shadowBlur = 0; // reset
 
-      // Tooltip Card info translation
-      const valText = `${Math.round(hoverPt.ele * eleScale)} ${eleUnit}`;
-      const distText = `${(hoverPt.dist_m * distScale).toFixed(2)} ${distUnit}`;
-      const gradeText = `${hoverPt.grade.toFixed(1)}%`;
-
-      const hasTime = hoverPt.elapsedSec !== undefined && this.route.hasTimestamps;
-      const cardWidth = hasTime ? 190 : 120;
-      const cardHeight = hasTime ? 104 : 62;
-      let cardX = hx + 10;
-      
-      // Prevent edge cutting off (right border constraint)
-      if (cardX + cardWidth > this.padding.left + this.chartWidth) {
-        cardX = hx - cardWidth - 10;
-      }
-      // Left border constraint
-      if (cardX < this.padding.left) {
-        cardX = this.padding.left + 5;
-      }
-
-      const cardY = Math.max(this.padding.top, Math.min(hy - cardHeight / 2, this.padding.top + this.chartHeight - cardHeight));
-
-      ctx.fillStyle = "rgba(20, 20, 20, 0.9)";
-      ctx.strokeStyle = hoverPt.paceColor ? `${hoverPt.paceColor}88` : "rgba(255, 255, 255, 0.15)";
-      ctx.lineWidth = 1.2;
-
-      ctx.beginPath();
-      ctx.roundRect(cardX, cardY, cardWidth, cardHeight, 6);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.font = "bold 12px Outfit, Inter, sans-serif";
-      ctx.fillStyle = "#ffffff";
-      ctx.textAlign = "left";
-      ctx.fillText(`Dist: ${distText}`, cardX + 8, cardY + 16);
-      ctx.fillText(`Ele: ${valText}`, cardX + 8, cardY + 34);
-      ctx.fillText(`Grade: ${gradeText}`, cardX + 8, cardY + 52);
-
-      if (hasTime) {
-        const hrs = Math.floor(hoverPt.elapsedSec / 3600);
-        const mins = Math.floor((hoverPt.elapsedSec % 3600) / 60);
-        const secs = Math.floor(hoverPt.elapsedSec % 60);
-        const timeStr = hrs > 0
-          ? `${hrs}:${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`
-          : `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-        const paceVal = isImperial ? hoverPt.paceMinPerMi : hoverPt.paceMinPerKm;
-        const totalPaceSecs = Math.round((paceVal || 0) * 60);
-        const paceStr = hoverPt.isStopped
-          ? "0:00 (⏸️ STOPPED)"
-          : `${Math.floor(totalPaceSecs / 60)}:${(totalPaceSecs % 60).toString().padStart(2, "0")} ${isImperial ? "min/mi" : "min/km"}`;
-
-        ctx.fillText(`Time: ${timeStr}`, cardX + 8, cardY + 70);
-        ctx.fillStyle = hoverPt.paceColor || "#38bdf8";
-        ctx.fillText(`Pace: ${paceStr}`, cardX + 8, cardY + 88);
-      }
+      this.updateCursorReadout(hoverPt, isImperial, distScale, distUnit, eleScale, eleUnit);
+    } else {
+      this.hideCursorReadout();
     }
 
     // 7. Draw Waypoint Hover Popover Pane
@@ -657,9 +614,18 @@ export class ElevationChart {
         serviceIconsText = " Waypoint Marker";
       }
 
-      if (station?.passes?.[0]?.cutoff_clock) {
+      const hoveredCutoffClock = this.hoverWaypoint.cutoff_clock !== undefined
+        ? this.hoverWaypoint.cutoff_clock
+        : station?.passes?.[0]?.cutoff_clock;
+      const hoveredCutoffElapsed = this.hoverWaypoint.cutoff_elapsed !== undefined
+        ? this.hoverWaypoint.cutoff_elapsed
+        : station?.passes?.[0]?.cutoff_elapsed;
+      if (hoveredCutoffClock || hoveredCutoffElapsed) {
+        const cutoffLabel = hoveredCutoffClock && hoveredCutoffElapsed
+          ? `${hoveredCutoffClock} (${hoveredCutoffElapsed})`
+          : (hoveredCutoffClock || hoveredCutoffElapsed);
         ctx.fillStyle = "rgba(255, 78, 78, 1.0)";
-        ctx.fillText(`⚠️ Cutoff: ${station.passes[0].cutoff_clock}`, cardX + 10, cardY + 56);
+        ctx.fillText(`⚠️ Cutoff: ${cutoffLabel}`, cardX + 10, cardY + 56);
         ctx.fillStyle = "rgba(255, 255, 255, 0.8)";
       } else {
         ctx.fillStyle = "rgba(255, 255, 255, 0.8)";
@@ -697,9 +663,79 @@ export class ElevationChart {
   }
 
   /**
+   * Updates the docked telemetry pill above the elevation chart for the hovered point.
+   * Uses DOM text nodes instead of innerHTML and keeps the elevation curve unobstructed.
+   */
+  updateCursorReadout(hoverPt, isImperial, distScale, distUnit, eleScale, eleUnit) {
+    if (!this.cursorReadoutEl) return;
+
+    const valText = `${Math.round(hoverPt.ele * eleScale).toLocaleString()} ${eleUnit}`;
+    const distText = `${(hoverPt.dist_m * distScale).toFixed(2)} ${distUnit}`;
+    const gradeVal = Number.isFinite(hoverPt.grade) ? hoverPt.grade : 0;
+    const gradeText = `${gradeVal > 0 ? "+" : ""}${gradeVal.toFixed(1)}%`;
+
+    const items = [
+      { label: "DIST", value: distText, color: "#38bdf8" },
+      { label: "ELE", value: valText, color: "#f8fafc" },
+      { label: "GRADE", value: gradeText, color: gradeVal >= 8 ? "#f87171" : (gradeVal <= -8 ? "#60a5fa" : "#fbbf24") },
+    ];
+
+    if (hoverPt.elapsedSec !== undefined && this.route?.hasTimestamps) {
+      const hrs = Math.floor(hoverPt.elapsedSec / 3600);
+      const mins = Math.floor((hoverPt.elapsedSec % 3600) / 60);
+      const secs = Math.floor(hoverPt.elapsedSec % 60);
+      const timeStr = hrs > 0
+        ? `${hrs}:${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`
+        : `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+      const paceVal = isImperial ? hoverPt.paceMinPerMi : hoverPt.paceMinPerKm;
+      const totalPaceSecs = Math.round((paceVal || 0) * 60);
+      const paceStr = hoverPt.isStopped
+        ? "0:00 (STOPPED)"
+        : `${Math.floor(totalPaceSecs / 60)}:${(totalPaceSecs % 60).toString().padStart(2, "0")} ${isImperial ? "min/mi" : "min/km"}`;
+      items.push({ label: "TIME", value: timeStr, color: "#cbd5e1" });
+      items.push({ label: "PACE", value: paceStr, color: hoverPt.paceColor || "#38bdf8" });
+    }
+
+    const fragment = document.createDocumentFragment();
+    items.forEach((entry, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement("span");
+        sep.textContent = "·";
+        sep.style.color = "rgba(255, 255, 255, 0.28)";
+        fragment.appendChild(sep);
+      }
+      const group = document.createElement("span");
+      const lbl = document.createElement("span");
+      lbl.textContent = `${entry.label} `;
+      lbl.style.color = "rgba(255, 255, 255, 0.5)";
+      lbl.style.fontSize = "10px";
+      const val = document.createElement("span");
+      val.textContent = entry.value;
+      val.style.color = entry.color;
+      group.appendChild(lbl);
+      group.appendChild(val);
+      fragment.appendChild(group);
+    });
+
+    this.cursorReadoutEl.replaceChildren(fragment);
+    this.cursorReadoutEl.style.borderColor = hoverPt.paceColor ? `${hoverPt.paceColor}88` : "rgba(255, 255, 255, 0.16)";
+    this.cursorReadoutEl.classList.remove("hidden");
+  }
+
+  /**
+   * Hides the docked elevation profile cursor readout pill.
+   */
+  hideCursorReadout() {
+    if (this.cursorReadoutEl) {
+      this.cursorReadoutEl.classList.add("hidden");
+    }
+  }
+
+  /**
    * Draws empty state visual.
    */
   drawEmptyState() {
+    this.hideCursorReadout();
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 

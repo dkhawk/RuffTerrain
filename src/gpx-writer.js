@@ -99,6 +99,9 @@ export function writeGPX(route) {
           if (pass.stretch_strategy) {
             passTag += ` stretch_strategy="${escapeXml(pass.stretch_strategy)}"`;
           }
+          if (pass.pacer_allowed !== undefined && pass.pacer_allowed !== null) {
+            passTag += ` pacer_allowed="${pass.pacer_allowed}"`;
+          }
           if (pass.eta_earliest) {
             passTag += ` eta_earliest="${escapeXml(pass.eta_earliest)}"`;
           }

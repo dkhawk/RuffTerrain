@@ -24,12 +24,12 @@
  * The preview controller iterates through trackpoint bearings to control camera panning and triggers contextual auto-pauses when approaching points of interest.
  */
 
-import { parseGPX, parseKML, reconcileCourse, getMetricsForPoint, calculateWarnings, haversine, snapToRouteSegments, recalculateRouteMetrics, classifyGradient, computeSectorGradient, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, isDefaultRunnerProfile, solvePacingTriangle, getRunnerProfiles, getActiveRunnerProfile, getActiveGoalPreset, getInterpolatedPointByTime } from "./gpx-parser.js";
+import { parseGPX, parseKML, reconcileCourse, getMetricsForPoint, calculateWarnings, haversine, snapToRouteSegments, recalculateRouteMetrics, classifyGradient, computeSectorGradient, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, isDefaultRunnerProfile, solvePacingTriangle, getRunnerProfiles, getActiveRunnerProfile, getActiveGoalPreset, getInterpolatedPointByTime, flattenWaypointPasses, findClosestTrackpointIndexByDist, isPacerAllowedForPass, syncStationPacerAccessibility } from "./gpx-parser.js";
 import { writeGPX } from "./gpx-writer.js";
 import { correctRouteElevations } from "./fetch-elevation.js";
 import { sendToGemini, fetchAvailableModels, generateWaypointFromDescription } from "./gemini-client.js";
 import { parseCalibrationTrack, buildEmpiricalProfile } from "./empirical-calibration.js";
-import { loadGoogleMaps, Map3DController, calculateBearing } from "./map-3d.js";
+import { loadGoogleMaps, Map3DController, calculateBearing, computeSwoopCameraRange, computeRangeScaledSpeed, SWOOP_MIN_RANGE_M, SWOOP_MAX_RANGE_M, DEFAULT_SWOOP_RAMP_DIST_M, SWOOP_SPEED_REF_RANGE_M, METERS_PER_FOOT } from "./map-3d.js";
 import { ElevationChart } from "./elevation-chart.js";
 import { fetchWeatherForecast, getWeatherConditionStyle, getElapsedHoursAtDistance, getWeatherWindowDetails } from "./fetch-weather.js";
 
@@ -38,9 +38,14 @@ import { fetchWeatherForecast, getWeatherConditionStyle, getElapsedHoursAtDistan
 // ==========================================
 
 // Credentials (API keys fallback to environment variables from .env.local)
+const DEFAULT_GEMINI_MODEL = "models/gemini-3.8-flash";
+const RETIRED_GEMINI_MODELS = new Set(["models/gemini-2.0-flash", "models/gemini-1.5-flash"]);
+const storedGeminiModel = localStorage.getItem("gemini_model");
 let apiKeyMaps = import.meta.env.VITE_GMAPS_API_KEY || import.meta.env.VITE_MAPS_API_KEY || localStorage.getItem("gmaps_api_key") || "";
 let apiKeyGemini = import.meta.env.VITE_GEMINI_API_KEY || localStorage.getItem("gemini_api_key") || "";
-let geminiModel = localStorage.getItem("gemini_model") || "models/gemini-2.0-flash";
+let geminiModel = (!storedGeminiModel || RETIRED_GEMINI_MODELS.has(storedGeminiModel))
+  ? DEFAULT_GEMINI_MODEL
+  : storedGeminiModel;
 
 // Active Route details parsed from GPX data
 let activeRoute = null;
@@ -68,6 +73,8 @@ try {
 let playbackAnimationId = null;
 let playbackDistance = 0;
 let playbackElapsedSec = 0;
+let playbackDepartureDistM = null;
+let cachedPauseDistancesM = [];
 let lastFrameTime = 0;
 let playbackInterval = null;
 let playbackIndex = 0;
@@ -75,8 +82,12 @@ let isPlaying = false;
 let lastPausedPoiIndex = -1; // Prevents getting stuck in a loop at the same POI trackpoint
 let lastPausedPoiId = null;  // Prevents getting stuck in a loop at the same POI
 let autoResumeTimeout = null; // Handles the timer for auto-continuing the preview
+let previewPoiBannerRequestId = 0; // Invalidates stale async weather updates when banner closes or playback resumes
 let isEditingPoiLocation = false; // Manages the edit location mode of the active POI
 let activeDialogWpt = null; // Waypoint currently loaded in the POI dialog
+let activeDialogPassDist = null; // Course distance (m) of the currently displayed pass in the POI dialog
+let activeDialogPassNum = null; // Pass number currently displayed in the POI dialog
+let activeFacetsPassIdx = 0; // Pass index being edited in the Aid Station Facets modal
 let currentAbortController = null; // Active Gemini Chat API AbortController
 let isPlacingNewPoi = false; // Placement mode flag
 let tempPoiData = null; // Temporary snapped point coordinates
@@ -309,9 +320,11 @@ const poiDialogCloseBottom = document.getElementById("poi-dialog-close-bottom");
 const closePreviewPoiBtn = document.getElementById("close-preview-poi-btn");
 
 const poiTimelinePassesList = document.getElementById("poi-timeline-passes-list");
+const poiServicesHeading = document.getElementById("poi-services-heading");
 const poiServicesIconsRow = document.getElementById("poi-services-icons-row");
 const poiTableRows = document.getElementById("poi-table-rows");
 const poiDialogEditBtn = document.getElementById("poi-dialog-edit-btn");
+const poiDialogDeleteBtn = document.getElementById("poi-dialog-delete-btn");
 const poiEditModeSelector = document.getElementById("poi-edit-mode-selector");
 const poiEditModeSnap = document.getElementById("poi-edit-mode-snap");
 const poiEditModeFree = document.getElementById("poi-edit-mode-free");
@@ -406,7 +419,7 @@ const previewPoiName = document.getElementById("preview-poi-name");
 const previewPoiType = document.getElementById("preview-poi-type");
 const previewPoiWeatherIcon = document.getElementById("preview-poi-weather-icon");
 const previewPoiWeatherTemp = document.getElementById("preview-poi-weather-temp");
-const previewPoiArriveTime = document.getElementById("preview-poi-arrive-time");
+const previewPoiCutoff = document.getElementById("preview-poi-cutoff");
 const previewPoiWeatherDesc = document.getElementById("preview-poi-weather-desc");
 const previewPoiAmenities = document.getElementById("preview-poi-amenities");
 const previewPoiNextDist = document.getElementById("preview-poi-next-dist");
@@ -455,6 +468,7 @@ const poiFacetsModal = document.getElementById("poi-facets-modal");
 const closeFacetsBtn = document.getElementById("close-facets-btn");
 const facetName = document.getElementById("facet-name");
 const facetType = document.getElementById("facet-type");
+const facetArriveLabel = document.getElementById("facet-arrive-label");
 const facetArrive = document.getElementById("facet-arrive");
 const facetSrvWater = document.getElementById("facet-srv-water");
 const facetSrvFood = document.getElementById("facet-srv-food");
@@ -462,6 +476,11 @@ const facetSrvToilets = document.getElementById("facet-srv-toilets");
 const facetSrvMedical = document.getElementById("facet-srv-medical");
 const facetAccDropbag = document.getElementById("facet-acc-dropbag");
 const facetAccCrew = document.getElementById("facet-acc-crew");
+const facetAccPacerLabel = document.getElementById("facet-acc-pacer-label");
+const facetAccPacer = document.getElementById("facet-acc-pacer");
+const facetPassPacerSection = document.getElementById("facet-pass-pacer-section");
+const facetPassPacerList = document.getElementById("facet-pass-pacer-list");
+const facetNotesLabel = document.getElementById("facet-notes-label");
 const facetNotes = document.getElementById("facet-notes");
 const saveFacetsBtn = document.getElementById("save-facets-btn");
 
@@ -579,7 +598,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // If we are currently showing details of this waypoint, refresh the dialog content
       if (poiDetailDialog && !poiDetailDialog.classList.contains("hidden") && poiValName.textContent === targetWpt.name) {
-        showPoiDetailDialog(targetWpt, targetWpt.closestTrackpointIndex, targetWpt.dist_m);
+        const refreshDist = targetWpt === activeDialogWpt && activeDialogPassDist !== null ? activeDialogPassDist : targetWpt.dist_m;
+        showPoiDetailDialog(targetWpt, targetWpt.closestTrackpointIndex, refreshDist);
       }
     }
   };
@@ -607,10 +627,10 @@ document.addEventListener("DOMContentLoaded", () => {
       elevationChart.draw();
       updateHUD(index);
 
-      // Check if they jumped directly onto an aid station / waypoint POI
-      const matchedPoi = activeRoute.waypoints.find(w => w.closestTrackpointIndex === index);
-      if (matchedPoi) {
-        showPoiDetailDialog(matchedPoi, index, matchedPoi.dist_m);
+      // Check if they jumped directly onto an aid station / waypoint pass (including inbound/later visits)
+      const matchedPass = flattenWaypointPasses(activeRoute).find(p => p.closestTrackpointIndex === index);
+      if (matchedPass) {
+        showPoiDetailDialog(matchedPass.wpt, index, matchedPass.dist_m);
       }
     }
   });
@@ -647,11 +667,12 @@ document.addEventListener("DOMContentLoaded", () => {
  * Updates the camera range label to show value in feet or meters depending on units.
  */
 function updateCameraRangeLabel(val) {
+  if (!rangeLabelVal || !Number.isFinite(val)) return;
   if (units === "imperial") {
-    const feet = Math.round(val * 3.28084);
-    rangeLabelVal.textContent = `${feet} ft`;
+    const feet = Math.round(val / METERS_PER_FOOT);
+    rangeLabelVal.textContent = `${feet.toLocaleString()} ft`;
   } else {
-    rangeLabelVal.textContent = `${val}m`;
+    rangeLabelVal.textContent = `${Math.round(val).toLocaleString()}m`;
   }
 }
 
@@ -945,9 +966,10 @@ function onExecutionPlanChanged() {
   if (lastWeatherLat !== null && lastWeatherLon !== null) {
     triggerWeatherWeather(lastWeatherLat, lastWeatherLon, true);
   }
-  // Refresh Waypoint details if open
+  // Refresh Waypoint details if open, keeping the currently viewed pass selected
   if (poiDetailDialog && !poiDetailDialog.classList.contains("hidden") && activeDialogWpt) {
-    showPoiDetailDialog(activeDialogWpt, activeDialogWpt.closestTrackpointIndex, activeDialogWpt.dist_m);
+    const refreshDist = activeDialogPassDist !== null ? activeDialogPassDist : activeDialogWpt.dist_m;
+    showPoiDetailDialog(activeDialogWpt, activeDialogWpt.closestTrackpointIndex, refreshDist);
   }
 }
 
@@ -1234,7 +1256,7 @@ async function updateWeatherUI(lat, lon) {
 
           card.innerHTML = `
             <div style="display: flex; flex-direction: column; text-align: left;">
-              <span class="station-name" style="font-size: 11px; font-weight: bold; color: #60a5fa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px;">${item.name}</span>
+              <span class="station-name" style="font-size: 11px; font-weight: bold; color: #60a5fa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px;">${escapeHtml(item.name)}</span>
               <span class="station-meta" style="font-size: 9px; color: var(--text-muted);">Elev: ${elevStr} | Dist: ${distStr}</span>
             </div>
             <div style="display: flex; flex-direction: column; align-items: flex-end; text-align: right;">
@@ -1525,15 +1547,18 @@ function getSegmentingNeighbors(d) {
     }
   }
 
-  const prevWpts = activeRoute.waypoints
-    .filter(w => w.dist_m < d - 15 && isMajorPoi(w))
-    .sort((a, b) => b.dist_m - a.dist_m);
-  const prevWpt = prevWpts[0];
+  const majorPasses = flattenWaypointPasses(activeRoute)
+    .filter(p => isMajorPoi(p.wpt));
 
-  const nextWpts = activeRoute.waypoints
-    .filter(w => w.dist_m > d + 15 && isMajorPoi(w))
+  const prevPasses = majorPasses
+    .filter(p => p.dist_m < d - 15)
+    .sort((a, b) => b.dist_m - a.dist_m);
+  const prevPass = prevPasses[0];
+
+  const nextPasses = majorPasses
+    .filter(p => p.dist_m > d + 15)
     .sort((a, b) => a.dist_m - b.dist_m);
-  const nextWpt = nextWpts[0];
+  const nextPass = nextPasses[0];
 
   const getStatsBetween = (startIdx, endIdx) => {
     let sIdx = Math.min(startIdx, endIdx);
@@ -1548,30 +1573,30 @@ function getSegmentingNeighbors(d) {
     return { gain, loss };
   };
 
-  const prevDist = prevWpt ? prevWpt.dist_m : 0;
+  const prevDist = prevPass ? prevPass.dist_m : 0;
   let prevIdx = 0;
-  if (prevWpt && prevWpt.closestTrackpointIndex !== undefined) {
-    prevIdx = prevWpt.closestTrackpointIndex;
+  if (prevPass && prevPass.closestTrackpointIndex !== undefined) {
+    prevIdx = prevPass.closestTrackpointIndex;
   }
   const prevStats = getStatsBetween(prevIdx, currIdx);
 
-  const nextDist = nextWpt ? nextWpt.dist_m : activeRoute.totalDistance;
+  const nextDist = nextPass ? nextPass.dist_m : activeRoute.totalDistance;
   let nextIdx = trackpoints.length - 1;
-  if (nextWpt && nextWpt.closestTrackpointIndex !== undefined) {
-    nextIdx = nextWpt.closestTrackpointIndex;
+  if (nextPass && nextPass.closestTrackpointIndex !== undefined) {
+    nextIdx = nextPass.closestTrackpointIndex;
   }
   const nextStats = getStatsBetween(currIdx, nextIdx);
 
   return {
     prev: { 
-      name: prevWpt ? prevWpt.name : "START", 
+      name: prevPass ? prevPass.displayName : "START", 
       dist_m: prevDist,
       relDist_m: d - prevDist,
       gain_m: prevStats.gain,
       loss_m: prevStats.loss
     },
     next: { 
-      name: nextWpt ? nextWpt.name : "FINISH", 
+      name: nextPass ? nextPass.displayName : "FINISH", 
       dist_m: nextDist,
       relDist_m: nextDist - d,
       gain_m: nextStats.gain,
@@ -1823,23 +1848,66 @@ function getInterpolatedPoint(distance) {
 }
 
 /**
+ * Formats a waypoint pass cutoff string combining clock and elapsed cutoffs when present.
+ */
+function formatPassCutoff(pass) {
+  if (!pass) return "";
+  if (pass.cutoff_clock && pass.cutoff_elapsed) {
+    return `${pass.cutoff_clock} (${pass.cutoff_elapsed})`;
+  }
+  return pass.cutoff_clock || pass.cutoff_elapsed || "";
+}
+
+/**
+ * Immediately hides the floating playback aid station banner, cancels any pending
+ * auto-resume timer, and invalidates any in-flight weather lookup so a stale
+ * async response cannot reopen the banner after playback starts or dismissal.
+ */
+function hidePreviewPoiBanner() {
+  previewPoiBannerRequestId++;
+  if (previewPoiBanner) {
+    previewPoiBanner.classList.add("hidden");
+  }
+  if (autoResumeTimeout) {
+    clearTimeout(autoResumeTimeout);
+    autoResumeTimeout = null;
+  }
+}
+
+/**
  * Displays premium floating POI preview banner during fly-through simulation
  * to avoid screen clutter, showing relative distances and expected arrival weather.
  */
 async function showPreviewPoiBanner(wpt, currentDist) {
   if (!previewPoiBanner) return;
+  const requestId = ++previewPoiBannerRequestId;
 
   if (cardImporter) cardImporter.classList.add("hidden");
   if (cardStats) cardStats.classList.add("hidden");
 
-  if (previewPoiName) previewPoiName.textContent = wpt.name;
+  const passes = wpt.extensions?.station?.passes || [];
+  let activePass = null;
+  let minPassDiff = Infinity;
+  passes.forEach(p => {
+    const diff = Math.abs((p.dist_m || 0) - currentDist);
+    if (diff < minPassDiff) {
+      minPassDiff = diff;
+      activePass = p;
+    }
+  });
+
+  if (previewPoiName) {
+    const hasDistinctLabel = activePass?.label && activePass.label.toLowerCase() !== (wpt.name || "").toLowerCase();
+    previewPoiName.textContent = hasDistinctLabel ? `${wpt.name} (${activePass.label})` : wpt.name;
+  }
   if (previewPoiSym) previewPoiSym.textContent = (wpt.sym?.includes("start") ? "🚀" : (wpt.sym?.includes("finish") ? "🏁" : (wpt.sym?.includes("water") ? "💧" : "📍")));
   if (previewPoiType) previewPoiType.textContent = (wpt.extensions?.station?.subtype || "Milestone").replace(/_/g, " ").toUpperCase();
 
   if (previewPoiAmenities) {
-    previewPoiAmenities.innerHTML = "";
+    previewPoiAmenities.replaceChildren();
     const s = wpt.extensions?.station?.services || {};
     const a = wpt.extensions?.station?.accessibility || {};
+    const pacerAllowedForPass = isPacerAllowedForPass(wpt, activePass);
     const serviceList = [];
     if (s.water || s.unmanaged_water) serviceList.push({ icon: "💧", label: "Water" });
     if (s.food || s.hot_food) serviceList.push({ icon: "🍔", label: "Food" });
@@ -1847,7 +1915,7 @@ async function showPreviewPoiBanner(wpt, currentDist) {
     if (s.medical) serviceList.push({ icon: "➕", label: "Medical" });
     if (s.sleep_area) serviceList.push({ icon: "🛌", label: "Sleep" });
     if (a.crew_allowed) serviceList.push({ icon: "🚗", label: "Crew" });
-    if (a.pacer_allowed) serviceList.push({ icon: "🏃", label: "Pacer" });
+    if (pacerAllowedForPass) serviceList.push({ icon: "🏃", label: "Pacer" });
     if (a.drop_bag_allowed) serviceList.push({ icon: "🎒", label: "Drop Bag" });
 
     if (serviceList.length === 0) {
@@ -1881,17 +1949,52 @@ async function showPreviewPoiBanner(wpt, currentDist) {
   const durationHrs = getPlanDurationHrs();
   const elapsedHrs = getElapsedHoursAtDistance(activeRoute, currentDist, durationHrs);
   const estArrivalMs = planStartMs + elapsedHrs * 3600 * 1000;
-  const arrivalDate = new Date(estArrivalMs);
 
-  if (previewPoiArriveTime) {
-    const arrTime = arrivalDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    previewPoiArriveTime.textContent = `Arrive: ${arrTime}`;
+  if (previewPoiCutoff) {
+    const cutoffText = formatPassCutoff(activePass);
+    if (cutoffText) {
+      previewPoiCutoff.textContent = `⏰ Cut-Off: ${cutoffText}`;
+      previewPoiCutoff.classList.remove("hidden");
+    } else {
+      previewPoiCutoff.textContent = "";
+      previewPoiCutoff.classList.add("hidden");
+    }
   }
   if (previewPoiWeatherDesc) previewPoiWeatherDesc.textContent = hasFetchedWeather ? "Loading forecast..." : "Forecast not fetched";
+
+  // Show the banner and apply pause/timer state immediately before awaiting weather
+  // so playback state flips right away and starting/dismissing playback cancels cleanly.
+  previewPoiBanner.classList.remove("hidden");
+
+  const disableAidPauseCheckbox = document.getElementById("disable-aid-pause-checkbox");
+  const disablePause = disableAidPauseCheckbox && disableAidPauseCheckbox.checked;
+  const pauseSecs = (settingsPauseTime && !isNaN(parseInt(settingsPauseTime.value))) ? parseInt(settingsPauseTime.value) : 5;
+
+  if (disablePause) {
+    if (autoResumeTimeout) clearTimeout(autoResumeTimeout);
+    autoResumeTimeout = setTimeout(() => {
+      if (requestId === previewPoiBannerRequestId) {
+        hidePreviewPoiBanner();
+      }
+    }, 3500);
+  } else {
+    pausePlayback();
+    if (autoResumeTimeout) clearTimeout(autoResumeTimeout);
+    autoResumeTimeout = null;
+    if (pauseSecs > 0) {
+      autoResumeTimeout = setTimeout(() => {
+        if (requestId === previewPoiBannerRequestId) {
+          hidePreviewPoiBanner();
+          startPlayback();
+        }
+      }, pauseSecs * 1000);
+    }
+  }
 
   if (hasFetchedWeather && apiKeyMaps) {
     try {
       const data = await fetchWeatherForecast(wpt.lat, wpt.lon, 96, apiKeyMaps);
+      if (requestId !== previewPoiBannerRequestId) return;
       if (data && data.forecastHours && data.forecastHours.length > 0) {
         const details = getWeatherWindowDetails(activeRoute, currentDist, data, estArrivalMs);
         if (details) {
@@ -1912,6 +2015,7 @@ async function showPreviewPoiBanner(wpt, currentDist) {
         }
       }
     } catch (e) {
+      if (requestId !== previewPoiBannerRequestId) return;
       if (previewPoiWeatherDesc) previewPoiWeatherDesc.textContent = "Forecast unavailable";
     }
   } else {
@@ -1921,26 +2025,86 @@ async function showPreviewPoiBanner(wpt, currentDist) {
       previewPoiWeatherDesc.textContent = apiKeyMaps ? "Forecast not fetched" : "No API Key";
     }
   }
+}
 
-  previewPoiBanner.classList.remove("hidden");
+/**
+ * Collects sorted, deduplicated cumulative distances (meters) where playback pauses
+ * at waypoint passes when auto-pause is enabled.
+ */
+function getRoutePauseDistances(route) {
+  const distances = [];
+  flattenWaypointPasses(route).forEach((entry) => {
+    const d = entry.dist_m;
+    if (!Number.isFinite(d)) return;
+    if (distances.length === 0 || d - distances[distances.length - 1] > 10) {
+      distances.push(d);
+    }
+  });
+  return distances;
+}
 
-  const disableAidPauseCheckbox = document.getElementById("disable-aid-pause-checkbox");
-  const disablePause = disableAidPauseCheckbox && disableAidPauseCheckbox.checked;
-  const pauseSecs = (settingsPauseTime && !isNaN(parseInt(settingsPauseTime.value))) ? parseInt(settingsPauseTime.value) : 5;
+/**
+ * Computes the forward travel bearing (degrees [0, 360)) from `fromDistM`.
+ * Uses a wider lookahead on departure from a stop and steps past duplicate
+ * zero-displacement GPS points so the camera never snaps toward due north.
+ */
+function getForwardHeading(fromDistM, isDeparture = false) {
+  const fallback = mapController?.currentCameraHeading || 0;
+  if (!activeRoute || !activeRoute.trackpoints || activeRoute.trackpoints.length < 2) {
+    return fallback;
+  }
+  const totalDist = activeRoute.totalDistance || 0;
+  const clampedDist = Math.max(0, Math.min(totalDist, fromDistM));
+  const originPt = getInterpolatedPoint(clampedDist);
+  if (!originPt) return fallback;
 
-  if (disablePause) {
-    // Show pop up HUD without stopping playback! Automatically dismiss after 3.5 seconds.
-    if (autoResumeTimeout) clearTimeout(autoResumeTimeout);
-    autoResumeTimeout = setTimeout(() => {
-      if (previewPoiBanner) previewPoiBanner.classList.add("hidden");
-    }, 3500);
-  } else if (pauseSecs > 0) {
-    pausePlayback();
-    if (autoResumeTimeout) clearTimeout(autoResumeTimeout);
-    autoResumeTimeout = setTimeout(() => {
-      if (previewPoiBanner) previewPoiBanner.classList.add("hidden");
-      startPlayback();
-    }, pauseSecs * 1000);
+  const avgSpacing = activeRoute.avgSpacing || 10;
+  const baseLookahead = isDeparture
+    ? Math.max(150, avgSpacing * 5)
+    : Math.max(50, avgSpacing * 3.5);
+
+  const candidates = [baseLookahead, 250, 500];
+  for (const offset of candidates) {
+    const targetDist = Math.min(totalDist, clampedDist + offset);
+    if (targetDist <= clampedDist) break;
+    const aheadPt = getInterpolatedPoint(targetDist);
+    if (aheadPt && haversine(originPt.lat, originPt.lon, aheadPt.lat, aheadPt.lon) >= 5) {
+      return calculateBearing(originPt.lat, originPt.lon, aheadPt.lat, aheadPt.lon);
+    }
+  }
+
+  // At the very end of the route, preserve the incoming approach bearing.
+  if (clampedDist > 5) {
+    const behindPt = getInterpolatedPoint(Math.max(0, clampedDist - baseLookahead));
+    if (behindPt && haversine(behindPt.lat, behindPt.lon, originPt.lat, originPt.lon) >= 5) {
+      return calculateBearing(behindPt.lat, behindPt.lon, originPt.lat, originPt.lon);
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Resolves the camera swoop transition distance (meters) so fast playback uses
+ * the full 2,400 m (~1.5 mi) swoop while low speeds still finish ramping in a
+ * natural time window.
+ */
+function getSwoopRampDistM(hasTimestamps, speedScale) {
+  if (hasTimestamps) return DEFAULT_SWOOP_RAMP_DIST_M;
+  const simSpeed = 20 * speedScale * speedScale;
+  return Math.min(DEFAULT_SWOOP_RAMP_DIST_M, Math.max(600, simSpeed * 4.5));
+}
+
+/**
+ * Syncs the range label (and slider thumb visually, without altering localStorage)
+ * to reflect the active swoop range during playback or station framing.
+ */
+function displayActiveCameraRange(rangeM) {
+  if (!Number.isFinite(rangeM)) return;
+  updateCameraRangeLabel(rangeM);
+  if (cameraRangeSlider) {
+    const min = parseFloat(cameraRangeSlider.min) || 300;
+    const max = parseFloat(cameraRangeSlider.max) || 10000;
+    cameraRangeSlider.value = String(Math.round(Math.max(min, Math.min(max, rangeM))));
   }
 }
 
@@ -1952,6 +2116,14 @@ async function showPreviewPoiBanner(wpt, currentDist) {
  */
 function startPlayback() {
   if (!activeRoute || activeRoute.trackpoints.length < 2) return;
+
+  // Dismiss any visible aid station banner and cancel pending timers/animation frames
+  // so playback never starts with a lingering banner or duplicate render loops.
+  hidePreviewPoiBanner();
+  if (playbackAnimationId) {
+    cancelAnimationFrame(playbackAnimationId);
+    playbackAnimationId = null;
+  }
 
   isPlaying = true;
   btnPlayback.textContent = "⏸";
@@ -1982,19 +2154,45 @@ function startPlayback() {
     }
   }
 
+  cachedPauseDistancesM = getRoutePauseDistances(activeRoute);
+  const disableAidPauseEl = document.getElementById("disable-aid-pause-checkbox");
+  const willPauseAtStops = !(disableAidPauseEl && disableAidPauseEl.checked);
+  const isNearStop = playbackDistance <= 100 || cachedPauseDistancesM.some(d => Math.abs(d - playbackDistance) <= 100);
+  playbackDepartureDistM = isNearStop ? playbackDistance : null;
+
+  if (mapController) {
+    const startPt = hasTimestamps
+      ? getInterpolatedPointByTime(activeRoute, playbackElapsedSec)
+      : getInterpolatedPoint(playbackDistance);
+    const speedScale = playbackSpeed ? parseInt(playbackSpeed.value, 10) : 5;
+    const departureHeading = getForwardHeading(playbackDistance, true);
+    const initialRange = computeSwoopCameraRange(playbackDistance, {
+      pauseDistancesM: cachedPauseDistancesM,
+      willPauseAtStops,
+      departureDistM: playbackDepartureDistM,
+      minRangeM: SWOOP_MIN_RANGE_M,
+      maxRangeM: SWOOP_MAX_RANGE_M,
+      rampDistM: getSwoopRampDistM(hasTimestamps, speedScale),
+    });
+    mapController.prepareForDeparture(startPt, departureHeading, initialRange);
+  }
+
   lastFrameTime = performance.now();
 
   function renderLoop(currentTime) {
     if (!isPlaying) return;
 
-    const dt = (currentTime - lastFrameTime) / 1000; // seconds
+    const dt = Math.max(0.001, Math.min(0.1, (currentTime - lastFrameTime) / 1000)); // seconds
     lastFrameTime = currentTime;
 
     const speedScale = parseInt(playbackSpeed.value, 10); // 1-10 slider
     const prevDist = playbackDistance;
+    const activeRangeM = (mapController && Number.isFinite(mapController.currentCameraRange) && mapController.currentCameraRange > 0)
+      ? mapController.currentCameraRange
+      : (mapController?.cameraRange || SWOOP_SPEED_REF_RANGE_M);
 
     if (hasTimestamps) {
-      const replayMultiplier = getPlaybackMultiplier(speedScale);
+      const replayMultiplier = computeRangeScaledSpeed(getPlaybackMultiplier(speedScale), activeRangeM);
       playbackElapsedSec += dt * replayMultiplier;
       if (playbackElapsedSec >= totalDurationSec) {
         playbackElapsedSec = totalDurationSec;
@@ -2005,14 +2203,15 @@ function startPlayback() {
         playbackIndex = pt.index;
       }
     } else {
-      const simSpeed = 20 * speedScale * speedScale; // 20m/s to 2000m/s
+      const baseSimSpeed = 20 * speedScale * speedScale; // 20m/s to 2000m/s at 1,500m reference range
+      const simSpeed = computeRangeScaledSpeed(baseSimSpeed, activeRangeM);
       playbackDistance += simSpeed * dt;
       if (playbackDistance >= activeRoute.totalDistance) {
         playbackDistance = activeRoute.totalDistance;
       }
     }
 
-    updatePlaybackFrame();
+    updatePlaybackFrame(dt);
 
     // Reset lastPausedPoiId if we move away from it by more than 50 meters
     if (lastPausedPoiId) {
@@ -2068,8 +2267,11 @@ function startPlayback() {
     if (reachedPoi) {
       const isMultiPass = crossedPass !== null;
       lastPausedPoiId = isMultiPass ? `${reachedPoi.id}-pass-${crossedPass.num}` : reachedPoi.id;
-      showPreviewPoiBanner(reachedPoi, playbackDistance);
-      return; 
+      showPreviewPoiBanner(reachedPoi, crossedPass ? crossedPass.dist_m : playbackDistance);
+      const disableAidPauseCheckbox = document.getElementById("disable-aid-pause-checkbox");
+      if (!(disableAidPauseCheckbox && disableAidPauseCheckbox.checked)) {
+        return;
+      }
     }
 
     const isFinished = hasTimestamps
@@ -2090,7 +2292,7 @@ function startPlayback() {
   playbackAnimationId = requestAnimationFrame(renderLoop);
 }
 
-function updatePlaybackFrame() {
+function updatePlaybackFrame(dt = 1 / 60) {
   const hasTimestamps = !!activeRoute?.hasTimestamps;
   const pt = hasTimestamps
     ? getInterpolatedPointByTime(activeRoute, playbackElapsedSec)
@@ -2102,16 +2304,23 @@ function updatePlaybackFrame() {
   }
   playbackIndex = pt.index;
 
-  // Calculate dynamic lookahead based on average point spacing (pure-pursuit style)
-  const avgSpacing = activeRoute.avgSpacing || 10;
-  const lookaheadDist = playbackDistance + Math.max(50, avgSpacing * 3.5);
-  const lookaheadPt = getInterpolatedPoint(lookaheadDist);
-  
-  const targetHeading = calculateBearing(pt.lat, pt.lon, lookaheadPt.lat, lookaheadPt.lon);
+  const isAligningDeparture = Boolean(mapController && mapController.headingAlignRemainingSec > 0);
+  const targetHeading = getForwardHeading(playbackDistance, isAligningDeparture);
 
   if (mapController) {
-    const speedScale = playbackSpeed ? parseInt(playbackSpeed.value) : 1;
-    mapController.updateCamera(pt, targetHeading, speedScale);
+    const speedScale = playbackSpeed ? parseInt(playbackSpeed.value, 10) : 1;
+    const disableAidPauseEl = document.getElementById("disable-aid-pause-checkbox");
+    const willPauseAtStops = !(disableAidPauseEl && disableAidPauseEl.checked);
+    const targetRange = computeSwoopCameraRange(playbackDistance, {
+      pauseDistancesM: cachedPauseDistancesM,
+      willPauseAtStops,
+      departureDistM: playbackDepartureDistM,
+      minRangeM: SWOOP_MIN_RANGE_M,
+      maxRangeM: SWOOP_MAX_RANGE_M,
+      rampDistM: getSwoopRampDistM(hasTimestamps, speedScale),
+    });
+    const appliedRange = mapController.updateCamera(pt, targetHeading, speedScale, { targetRange, dt });
+    displayActiveCameraRange(appliedRange);
   }
 
   const idxInt = Math.floor(playbackIndex);
@@ -2401,6 +2610,10 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
     poiDialogEditBtn.textContent = "📍 Relocate Waypoint";
     poiDialogEditBtn.style.backgroundColor = "var(--primary-color)";
   }
+  if (poiDialogDeleteBtn) {
+    poiDialogDeleteBtn.dataset.confirmPending = "false";
+    poiDialogDeleteBtn.textContent = "🗑️ Delete";
+  }
   if (poiEditModeSelector) {
     poiEditModeSelector.classList.add("hidden");
   }
@@ -2430,19 +2643,28 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
     }
   });
   const activePass = passes[activePassIdx];
+  activeDialogPassDist = activePass ? activePass.dist_m : currentDist;
+  activeDialogPassNum = activePass ? activePass.num : null;
 
   // Render pass tags
   if (passes.length > 1) {
     poiValPassTag.textContent = `Pass ${activePass.num} of ${passes.length}`;
     poiValPassTag.classList.remove("hidden");
+    if (poiServicesHeading) {
+      poiServicesHeading.textContent = `Available Amenities (Pass ${activePass.num} of ${passes.length}):`;
+    }
   } else {
     poiValPassTag.textContent = "Waypoint";
     poiValPassTag.classList.remove("hidden");
+    if (poiServicesHeading) {
+      poiServicesHeading.textContent = "Available Amenities:";
+    }
   }
 
   // Render cutoff tags
-  if (activePass && activePass.cutoff_clock) {
-    poiValCutoffTag.textContent = `CUTOFF: ${activePass.cutoff_clock}`;
+  const activeCutoffText = formatPassCutoff(activePass);
+  if (activeCutoffText) {
+    poiValCutoffTag.textContent = `CUTOFF: ${activeCutoffText}`;
     poiValCutoffTag.classList.remove("hidden");
   } else {
     poiValCutoffTag.classList.add("hidden");
@@ -2498,8 +2720,18 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
   const nextTravel = Math.max(0, nextElapsed - elapsedHrs);
   if (poiValNext) poiValNext.textContent = `${formatDistance(nextDiff)} (${formatSplitTime(nextTravel)}, ${neighbors.next.name})`;
 
-  // Detailed passes lists
-  poiTimelinePassesList.innerHTML = "";
+  // Detailed passes list (shows per-pass pacer eligibility and lets users switch visits)
+  const hasMixedPacer = passes.length > 1 &&
+    passes.some((p) => isPacerAllowedForPass(wpt, p)) &&
+    passes.some((p) => !isPacerAllowedForPass(wpt, p));
+  const switchToPass = (targetPass) => {
+    const targetIdx = activeRoute?.trackpoints?.length
+      ? findClosestTrackpointIndexByDist(activeRoute.trackpoints, targetPass.dist_m)
+      : index;
+    showPoiDetailDialog(wpt, targetIdx, targetPass.dist_m);
+  };
+
+  poiTimelinePassesList.replaceChildren();
   if (passes.length > 0) {
     passes.forEach(p => {
       const li = document.createElement("li");
@@ -2510,7 +2742,21 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
       if (p.label) {
         itemText += ` - ${p.label}`;
       }
+      if (isPacerAllowedForPass(wpt, p)) {
+        itemText += " · 🏃 Pacer";
+      } else if (hasMixedPacer) {
+        itemText += " · No pacer";
+      }
       li.textContent = itemText;
+      if (passes.length > 1) {
+        li.style.cursor = "pointer";
+        li.title = "Click to inspect this visit";
+        if (activePass && p.num === activePass.num) {
+          li.style.fontWeight = "600";
+          li.style.color = "var(--text-color)";
+        }
+        li.addEventListener("click", () => switchToPass(p));
+      }
       poiTimelinePassesList.appendChild(li);
     });
   } else {
@@ -2582,7 +2828,9 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
     if (s.medical) serviceList.push({ icon: "➕", label: "Aid" });
     if (s.sleep_area) serviceList.push({ icon: "🛌", label: "Sleep" });
     if (a.crew_allowed) serviceList.push({ icon: "🚗", label: "Crew Access" });
-    if (a.pacer_allowed) serviceList.push({ icon: "🏃", label: "Pacer Exchange" });
+    // Honor per-pass pacer overrides (e.g. Spring Creek AS #2 outbound = No, AS #8 inbound = Yes)
+    const pacerAllowedForPass = isPacerAllowedForPass(wpt, activePass);
+    if (pacerAllowedForPass) serviceList.push({ icon: "🏃", label: "Pacer Exchange" });
     if (a.drop_bag_allowed) serviceList.push({ icon: "🎒", label: "Drop Bag" });
 
     // Secondary checks in name strings
@@ -2657,8 +2905,13 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
       tdWeather.setAttribute("data-pass-weather-dist", p.dist_m);
       tdWeather.setAttribute("data-pass-weather-ms", pArrivalMs);
 
+      const tdPacer = document.createElement("td");
+      const passPacerAllowed = isPacerAllowedForPass(wpt, p);
+      tdPacer.textContent = passPacerAllowed ? "🏃 Yes" : "No";
+      tdPacer.style.color = passPacerAllowed ? "#34d399" : "var(--text-muted)";
+
       const tdCutoff = document.createElement("td");
-      tdCutoff.textContent = p.cutoff_clock || p.cutoff_elapsed || "--";
+      tdCutoff.textContent = formatPassCutoff(p) || "--";
 
       tr.appendChild(tdNum);
       tr.appendChild(tdArrive);
@@ -2667,12 +2920,21 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
       tr.appendChild(tdPrev);
       tr.appendChild(tdNext);
       tr.appendChild(tdWeather);
+      tr.appendChild(tdPacer);
       tr.appendChild(tdCutoff);
 
       // Highlight active pass row
       if (activePass && p.num === activePass.num) {
         tr.style.backgroundColor = "rgba(255, 184, 52, 0.08)";
         tr.style.borderLeft = "2px solid var(--primary-color)";
+      }
+      if (passes.length > 1) {
+        tr.style.cursor = "pointer";
+        tr.title = "Click to inspect this visit";
+        tr.addEventListener("click", (e) => {
+          if (e.target.closest("button, input, a")) return;
+          switchToPass(p);
+        });
       }
 
       poiTableRows.appendChild(tr);
@@ -2709,6 +2971,11 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
     tdWeather.setAttribute("data-pass-weather-dist", currentDist);
     tdWeather.setAttribute("data-pass-weather-ms", pArrivalMs);
 
+    const tdPacer = document.createElement("td");
+    const singlePacerAllowed = isPacerAllowedForPass(wpt, null);
+    tdPacer.textContent = singlePacerAllowed ? "🏃 Yes" : "No";
+    tdPacer.style.color = singlePacerAllowed ? "#34d399" : "var(--text-muted)";
+
     const tdCutoff = document.createElement("td");
     tdCutoff.textContent = "--";
 
@@ -2719,6 +2986,7 @@ async function showPoiDetailDialog(wpt, index, referenceDist = null, startCollap
     tr.appendChild(tdPrev);
     tr.appendChild(tdNext);
     tr.appendChild(tdWeather);
+    tr.appendChild(tdPacer);
     tr.appendChild(tdCutoff);
 
     poiTableRows.appendChild(tr);
@@ -2791,12 +3059,9 @@ function closePoiDetailDialog(resumePlayback = false) {
   if (poiDetailDialog) {
     poiDetailDialog.classList.add("hidden");
   }
+  hidePreviewPoiBanner();
   if (cardImporter && studioTabPoi?.classList.contains("active")) {
     cardImporter.classList.add("hidden");
-  }
-  if (autoResumeTimeout) {
-    clearTimeout(autoResumeTimeout);
-    autoResumeTimeout = null;
   }
   if (resumePlayback) {
     startPlayback();
@@ -2900,51 +3165,70 @@ function renderRecentCoursesList() {
 
 
 /**
+ * Removes a physical waypoint (and any matching detour trackpoint) from the active
+ * route, recalculates metrics, refreshes all visualizers, and persists state.
+ *
+ * @param {Object} targetWpt The waypoint object reference to delete
+ * @returns {boolean} True if a waypoint was removed
+ */
+function deleteWaypoint(targetWpt) {
+  if (!activeRoute || !Array.isArray(activeRoute.waypoints) || !targetWpt) return false;
+  const wptIndex = activeRoute.waypoints.indexOf(targetWpt);
+  if (wptIndex === -1) return false;
+
+  const prevLat = targetWpt.lat;
+  const prevLon = targetWpt.lon;
+
+  activeRoute.waypoints.splice(wptIndex, 1);
+
+  // Remove matching detour trackpoint if one was spliced for this waypoint
+  const matchIdx = activeRoute.trackpoints.findIndex(
+    pt => Math.abs(pt.lat - prevLat) < 0.000001 && Math.abs(pt.lon - prevLon) < 0.000001
+  );
+  if (matchIdx !== -1 && activeRoute.trackpoints.length > 2) {
+    activeRoute.trackpoints.splice(matchIdx, 1);
+  }
+
+  recalculateRouteMetrics(activeRoute);
+
+  if (mapController) {
+    const isClimb = climbColorsCheckbox?.checked || false;
+    const isSpeed = document.getElementById("speed-colors-checkbox")?.checked || false;
+    mapController.drawRoute(activeRoute, isClimb, isSpeed);
+  }
+  if (elevationChart) elevationChart.setRoute(activeRoute);
+  updateRouteStatsUI(activeRoute);
+  renderWarningsUI(activeRoute);
+  if (typeof updateHUD === "function") updateHUD(Math.min(playbackIndex, Math.max(0, activeRoute.trackpoints.length - 1)));
+
+  showToast(`Removed waypoint: ${targetWpt.name}`);
+  saveActiveRouteState();
+  renderEditWaypointList();
+  closePoiDetailDialog(false);
+  return true;
+}
+
+/**
  * Renders the waypoint list in the Edit Course sidebar panel.
  */
 function renderEditWaypointList() {
   if (!editWaypointList) return;
 
   if (!activeRoute || !activeRoute.waypoints || activeRoute.waypoints.length === 0) {
-    editWaypointList.innerHTML = `<span style="font-size: 10px; color: var(--text-muted); text-align: center; font-style: italic; padding: 6px 0; display: block; width: 100%;">No waypoints loaded.</span>`;
+    editWaypointList.replaceChildren();
+    const emptyMsg = document.createElement("span");
+    emptyMsg.style.cssText = "font-size: 10px; color: var(--text-muted); text-align: center; font-style: italic; padding: 6px 0; display: block; width: 100%;";
+    emptyMsg.textContent = "No waypoints loaded.";
+    editWaypointList.appendChild(emptyMsg);
     return;
   }
 
-  // Build flattened list of check point arrivals across all loops
-  const flatList = [];
-  activeRoute.waypoints.forEach((wpt, wptIndex) => {
-    const passes = wpt.extensions?.station?.passes || [];
-    if (passes.length > 0) {
-      passes.forEach((pass) => {
-        flatList.push({
-          wpt,
-          wptIndex,
-          passNum: pass.num,
-          dist_m: pass.dist_m,
-          label: pass.label,
-          target_arrival: pass.target_arrival,
-          displayName: `${pass.label || wpt.name}`
-        });
-      });
-    } else {
-      flatList.push({
-        wpt,
-        wptIndex,
-        passNum: null,
-        dist_m: wpt.dist_m,
-        label: null,
-        target_arrival: null,
-        displayName: wpt.name
-      });
-    }
-  });
+  // Build flattened chronological list of checkpoint arrivals across all passes
+  const flatList = flattenWaypointPasses(activeRoute);
 
-  // Sort chronologically by distance
-  flatList.sort((a, b) => a.dist_m - b.dist_m);
-
-  editWaypointList.innerHTML = "";
+  editWaypointList.replaceChildren();
   flatList.forEach((itemObj) => {
-    const { wpt, wptIndex, passNum, dist_m, displayName, target_arrival } = itemObj;
+    const { wpt, passNum, dist_m, displayName, target_arrival } = itemObj;
     const item = document.createElement("div");
     item.style.display = "flex";
     item.style.alignItems = "center";
@@ -2973,7 +3257,7 @@ function renderEditWaypointList() {
     nameSpan.style.overflow = "hidden";
     nameSpan.style.textOverflow = "ellipsis";
     const distVal = units === "imperial" 
-      ? `${(dist_m / 1609.34).toFixed(1)} mi` 
+      ? `${(dist_m / 1609.344).toFixed(1)} mi` 
       : `${(dist_m / 1000).toFixed(1)} km`;
 
     let etaText = "";
@@ -3028,46 +3312,39 @@ function renderEditWaypointList() {
       }, 150);
     });
 
-    // Delete button
+    // Non-blocking two-click inline delete button
     const delBtn = document.createElement("button");
     delBtn.textContent = "❌";
     delBtn.style.background = "none";
     delBtn.style.border = "none";
     delBtn.style.cursor = "pointer";
     delBtn.style.fontSize = "11px";
-    delBtn.style.padding = "4px";
+    delBtn.style.padding = "4px 6px";
     delBtn.style.borderRadius = "4px";
+    delBtn.style.color = "#f87171";
     delBtn.style.transition = "background-color 0.15s";
     delBtn.addEventListener("mouseenter", () => delBtn.style.background = "rgba(239,68,68,0.15)");
-    delBtn.addEventListener("mouseleave", () => delBtn.style.background = "none");
-    delBtn.title = "Delete physical waypoint";
+    delBtn.addEventListener("mouseleave", () => {
+      if (delBtn.dataset.confirmPending !== "true") {
+        delBtn.style.background = "none";
+      }
+    });
+    delBtn.title = "Delete physical waypoint (click twice to confirm)";
+    let resetConfirmTimer = null;
     delBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (confirm(`Are you sure you want to delete ${wpt.name}?`)) {
-        const prevLat = wpt.lat;
-        const prevLon = wpt.lon;
-
-        activeRoute.waypoints.splice(wptIndex, 1);
-        
-        // Remove matching detour trackpoint
-        const matchIdx = activeRoute.trackpoints.findIndex(
-          pt => Math.abs(pt.lat - prevLat) < 0.000001 && Math.abs(pt.lon - prevLon) < 0.000001
-        );
-        if (matchIdx !== -1) {
-          activeRoute.trackpoints.splice(matchIdx, 1);
-        }
-
-        recalculateRouteMetrics(activeRoute);
-        
-        mapController.drawRoute(activeRoute, climbColorsCheckbox?.checked);
-        if (elevationChart) elevationChart.setRoute(activeRoute);
-        updateRouteStatsUI(activeRoute);
-        renderWarningsUI(activeRoute);
-        
-        showToast(`Removed waypoint: ${wpt.name}`);
-        saveActiveRouteState();
-        renderEditWaypointList();
-        closePoiDetailDialog(false);
+      if (delBtn.dataset.confirmPending === "true") {
+        if (resetConfirmTimer) clearTimeout(resetConfirmTimer);
+        deleteWaypoint(wpt);
+      } else {
+        delBtn.dataset.confirmPending = "true";
+        delBtn.textContent = "Confirm?";
+        delBtn.style.background = "rgba(239,68,68,0.28)";
+        resetConfirmTimer = setTimeout(() => {
+          delBtn.dataset.confirmPending = "false";
+          delBtn.textContent = "❌";
+          delBtn.style.background = "none";
+        }, 4000);
       }
     });
 
@@ -3318,7 +3595,7 @@ function processGpxContent(text, filename) {
   if (chatMessages) {
     chatMessages.innerHTML = `
       <div class="message assistant">
-        <p>Imported "<strong>${activeRoute.name}</strong>" successfully. Paste race details or ask me to configure aid stations.</p>
+        <p>Imported "<strong>${escapeHtml(activeRoute.name)}</strong>" successfully. Paste race details or ask me to configure aid stations.</p>
       </div>
     `;
   }
@@ -3351,7 +3628,8 @@ function processGpxContent(text, filename) {
       hudMetricTime.classList.add("hidden");
     }
   }
-  if (cardGeminiChat) cardGeminiChat.classList.remove("hidden");
+  // Keep Gemini Chat view controlled strictly by studio tabs so it does not leak
+  // below the Edit Course view when a route is loaded.
   const toggleChatBtn = document.getElementById("toggle-chat-btn");
   if (toggleChatBtn) toggleChatBtn.classList.remove("hidden");
 
@@ -3367,7 +3645,8 @@ function processGpxContent(text, filename) {
       const isClimb = climbColorsCheckbox ? climbColorsCheckbox.checked : false;
       const isSpeed = speedColorsCheckbox ? speedColorsCheckbox.checked : false;
       mapController.drawRoute(activeRoute, isClimb, isSpeed);
-      mapController.syncToTrackpoint(0, true);
+      mapController.syncToTrackpoint(0, true, { range: SWOOP_MIN_RANGE_M, heading: getForwardHeading(0, true) });
+      displayActiveCameraRange(SWOOP_MIN_RANGE_M);
     } catch(e) { console.warn("MapController drawRoute error:", e); }
   }
 
@@ -3427,34 +3706,34 @@ function updateRouteStatsUI(route) {
     let maxGap = 0;
     let gapDesc = "None";
 
-    const sortedWpts = [...(route.waypoints || [])].sort((a, b) => (a.dist_m || 0) - (b.dist_m || 0));
+    const sortedPasses = flattenWaypointPasses(route);
 
-    if (sortedWpts.length === 0) {
+    if (sortedPasses.length === 0) {
       maxGap = route.totalDistance || 0;
       gapDesc = "Start ➔ Finish";
     } else {
-      let maxDist = Math.max(0, sortedWpts[0].dist_m || 0);
+      let maxDist = Math.max(0, sortedPasses[0].dist_m || 0);
       maxDist = Math.min(maxDist, route.totalDistance || 0);
-      gapDesc = `Start ➔ ${sortedWpts[0].name}`;
+      gapDesc = `Start ➔ ${sortedPasses[0].displayName}`;
       maxGap = maxDist;
 
-      for (let i = 1; i < sortedWpts.length; i++) {
-        let prevD = Math.max(0, sortedWpts[i-1].dist_m || 0);
-        let currD = Math.max(0, sortedWpts[i].dist_m || 0);
+      for (let i = 1; i < sortedPasses.length; i++) {
+        let prevD = Math.max(0, sortedPasses[i-1].dist_m || 0);
+        let currD = Math.max(0, sortedPasses[i].dist_m || 0);
         prevD = Math.min(prevD, route.totalDistance || 0);
         currD = Math.min(currD, route.totalDistance || 0);
 
         const g = currD - prevD;
         if (g > maxGap) {
           maxGap = g;
-          gapDesc = `${sortedWpts[i-1].name} ➔ ${sortedWpts[i].name}`;
+          gapDesc = `${sortedPasses[i-1].displayName} ➔ ${sortedPasses[i].displayName}`;
         }
       }
 
-      const lastG = Math.max(0, (route.totalDistance || 0) - (sortedWpts[sortedWpts.length - 1].dist_m || 0));
+      const lastG = Math.max(0, (route.totalDistance || 0) - (sortedPasses[sortedPasses.length - 1].dist_m || 0));
       if (lastG > maxGap) {
         maxGap = lastG;
-        gapDesc = `${sortedWpts[sortedWpts.length - 1].name} ➔ Finish`;
+        gapDesc = `${sortedPasses[sortedPasses.length - 1].displayName} ➔ Finish`;
       }
     }
 
@@ -3557,11 +3836,11 @@ function setupEventListeners() {
   const populateModelDropdown = async (forceFetch = false) => {
     if (!geminiModelSelect) return;
 
-    // Standard fallback models
+    // Standard fallback models (current live Gemini Flash/Pro models)
     const fallbackModels = [
-      { name: "models/gemini-2.0-flash", displayName: "Gemini 2.0 Flash (Default)" },
-      { name: "models/gemini-1.5-flash", displayName: "Gemini 1.5 Flash" },
-      { name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro" }
+      { name: "models/gemini-3.8-flash", displayName: "Gemini 3.8 Flash (Default)" },
+      { name: "models/gemini-3.1-flash-lite", displayName: "Gemini 3.1 Flash Lite" },
+      { name: "models/gemini-3.1-pro-preview", displayName: "Gemini 3.1 Pro Preview" }
     ];
 
     let models = fallbackModels;
@@ -3672,10 +3951,14 @@ function setupEventListeners() {
   setupKeysTriggerWelcome.addEventListener("click", openSettings);
   closeSettingsBtn.addEventListener("click", () => settingsOverlay.classList.add("hidden"));
 
-  // Open / Import trigger toggles the importer card panel
+  // Open / Import trigger toggles the importer card panel and refreshes the waypoint list
   if (importTriggerBtn && cardImporter) {
     importTriggerBtn.addEventListener("click", () => {
+      const wasHidden = cardImporter.classList.contains("hidden");
       cardImporter.classList.toggle("hidden");
+      if (wasHidden) {
+        renderEditWaypointList();
+      }
     });
   }
 
@@ -3833,7 +4116,10 @@ function setupEventListeners() {
     if (view) view.classList.remove("hidden");
   };
 
-  if (studioTabEdit) studioTabEdit.addEventListener("click", () => activateStudioTab(studioTabEdit, studioViewEdit));
+  if (studioTabEdit) studioTabEdit.addEventListener("click", () => {
+    activateStudioTab(studioTabEdit, studioViewEdit);
+    renderEditWaypointList();
+  });
   if (studioTabRunner) studioTabRunner.addEventListener("click", () => {
     activateStudioTab(studioTabRunner, studioViewRunner);
     if (typeof renderRunnerSectorsUI === "function") renderRunnerSectorsUI();
@@ -4262,15 +4548,36 @@ function setupEventListeners() {
 
   const cycleWpt = (direction) => {
     if (!activeRoute || !activeRoute.waypoints || activeRoute.waypoints.length === 0) return;
-    const wpts = [...activeRoute.waypoints].sort((a,b) => a.dist_m - b.dist_m);
-    let curIdx = wpts.findIndex(w => w.name === activeDialogWpt?.name);
+    const flatPasses = flattenWaypointPasses(activeRoute);
+    if (flatPasses.length === 0) return;
+
+    // Match the currently viewed pass by both waypoint identity and closest distance
+    const refPassDist = activeDialogPassDist !== null ? activeDialogPassDist : playbackDistance;
+    let curIdx = -1;
+    let bestDiff = Infinity;
+    flatPasses.forEach((p, idx) => {
+      if (p.wpt === activeDialogWpt) {
+        const diff = Math.abs(p.dist_m - refPassDist);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          curIdx = idx;
+        }
+      }
+    });
     if (curIdx === -1) curIdx = 0;
-    let nextIdx = (curIdx + direction + wpts.length) % wpts.length;
-    const targetWpt = wpts[nextIdx];
-    if (targetWpt) {
-      showPoiDetailDialog(targetWpt, targetWpt.closestTrackpointIndex || 0, targetWpt.dist_m);
+
+    const nextIdx = (curIdx + direction + flatPasses.length) % flatPasses.length;
+    const targetPass = flatPasses[nextIdx];
+    if (targetPass) {
+      playbackDistance = targetPass.dist_m;
+      playbackIndex = targetPass.closestTrackpointIndex || 0;
+      showPoiDetailDialog(targetPass.wpt, targetPass.closestTrackpointIndex || 0, targetPass.dist_m);
       if (mapController) {
-        mapController.syncToTrackpoint(targetWpt.closestTrackpointIndex || 0, true);
+        mapController.syncToTrackpoint(targetPass.closestTrackpointIndex || 0, true, {
+          range: SWOOP_MIN_RANGE_M,
+          heading: getForwardHeading(targetPass.dist_m, true),
+        });
+        displayActiveCameraRange(SWOOP_MIN_RANGE_M);
       }
     }
   };
@@ -4818,7 +5125,11 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
   const sunriseHrs = parseHrs(sunriseStr);
   const sunsetHrs = parseHrs(sunsetStr);
 
-  let wpts = [...(route.waypoints || [])].sort((a, b) => a.dist_m - b.dist_m);
+  let wpts = flattenWaypointPasses(route).map(p => ({
+    name: p.displayName,
+    dist_m: p.dist_m,
+    wpt: p.wpt
+  }));
   if (wpts.length < 2) {
     wpts = [];
     const totM = route.totalDistance;
@@ -5015,7 +5326,7 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
 
     card.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 6px;">
-        <span style="font-size: 13px; font-weight: 800; color: #60a5fa;">${wStart.name} ➔ ${wEnd.name}</span>
+        <span style="font-size: 13px; font-weight: 800; color: #60a5fa;">${escapeHtml(wStart.name)} ➔ ${escapeHtml(wEnd.name)}</span>
         <span style="font-size: 10px; padding: 2px 8px; border-radius: 12px; background: ${terrainBg}; color: ${terrainCol}; font-weight: 700;">${terrainLabel}</span>
       </div>
       
@@ -5207,9 +5518,10 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
       if (activeRoute.waypoints && activeRoute.waypoints.length > 0) {
         const planStartMs = getPlanStartMs();
         const planDuration = getPlanDurationHrs();
-        activeRoute.waypoints.slice().sort((a, b) => a.dist_m - b.dist_m).forEach(wpt => {
-          const dMi = wpt.dist_m / 1609.34;
-          const elHrs = getElapsedHoursAtDistance(activeRoute, wpt.dist_m, planDuration);
+        flattenWaypointPasses(activeRoute).forEach(entry => {
+          const { wpt, dist_m, displayName, cutoff_clock, cutoff_elapsed, stretch_strategy, pacer_allowed } = entry;
+          const dMi = dist_m / 1609.344;
+          const elHrs = getElapsedHoursAtDistance(activeRoute, dist_m, planDuration);
           const elStr = formatSplitTime(elHrs);
           
           const targetMs = planStartMs + elHrs * 3600 * 1000;
@@ -5223,17 +5535,20 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
           const tStr = `${tDate.toLocaleDateString([], {weekday:'short'})} ${tDate.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}`;
           const rStr = `${fDate.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})} - ${sDate.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}`;
           
-          const cutoff = wpt.extensions?.station?.passes?.[0]?.cutoff_clock || wpt.extensions?.station?.passes?.[0]?.cutoff_elapsed || "--";
-          const notes = wpt.extensions?.station?.passes?.[0]?.stretch_strategy || wpt.desc || "";
+          const cutoff = cutoff_clock || cutoff_elapsed || "--";
+          const notes = stretch_strategy || wpt.desc || "";
+          const pacerBadge = pacer_allowed
+            ? ` <span style="display:inline-block; font-size:10px; font-weight:700; color:#065f46; background:#d1fae5; border:1px solid #6ee7b7; border-radius:10px; padding:1px 6px; margin-left:4px;">🏃 Pacer</span>`
+            : "";
 
           aidRowsHtml += `
             <tr>
-              <td><strong>${escapeHtml(wpt.name)}</strong></td>
+              <td><strong>${escapeHtml(displayName)}</strong>${pacerBadge}</td>
               <td>${dMi.toFixed(1)} mi</td>
               <td><strong style="color: #1e40af;">${tStr}</strong></td>
               <td>${rStr}</td>
               <td>${elStr}</td>
-              <td>${cutoff}</td>
+              <td>${escapeHtml(cutoff)}</td>
               <td>${escapeHtml(notes)}</td>
             </tr>
           `;
@@ -5547,13 +5862,13 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
           
           card.innerHTML = `
             <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 6px;">
-              <span style="font-size: 13px; font-weight: 800; color: #10b981;">${sec.name}</span>
+              <span style="font-size: 13px; font-weight: 800; color: #10b981;">${escapeHtml(sec.name)}</span>
               <span style="font-size: 10px; padding: 2px 8px; border-radius: 12px; background: ${terrainBg}; color: ${terrainCol}; font-weight: 700;">${terrainLabel}</span>
             </div>
             
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 11px; color: var(--text-secondary);">
               <div>📏 Dist: <strong style="color:#fff;">${sec.distance_mi.toFixed(1)} mi</strong> (${sec.avg_grade > 0 ? "+"+sec.avg_grade.toFixed(1) : sec.avg_grade.toFixed(1)}% grade)</div>
-              <div>🤖 Strategy: <strong style="color:#60a5fa; font-size:10px;">${sec.strategy}</strong></div>
+              <div>🤖 Strategy: <strong style="color:#60a5fa; font-size:10px;">${escapeHtml(sec.strategy)}</strong></div>
             </div>
             
             <div style="display: flex; justify-content: space-between; align-items: center; font-size: 11px; padding-top: 2px;">
@@ -5614,7 +5929,7 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
       const routeName = activeRoute ? activeRoute.name : "route";
       chatMessages.innerHTML = `
         <div class="message assistant">
-          <p>Cleared conversation history. Ask me to configure aid stations or paste new details for "<strong>${routeName}</strong>".</p>
+          <p>Cleared conversation history. Ask me to configure aid stations or paste new details for "<strong>${escapeHtml(routeName)}</strong>".</p>
         </div>
       `;
       showToast("Conversation context cleared.");
@@ -6016,10 +6331,14 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
       if (response.stations && response.stations.length > 0) {
         reconcileCourse(activeRoute, response, units);
 
-        mapController.drawRoute(activeRoute, climbColorsCheckbox.checked);
+        const isClimb = climbColorsCheckbox ? climbColorsCheckbox.checked : false;
+        const isSpeed = document.getElementById("speed-colors-checkbox")?.checked || false;
+        mapController.drawRoute(activeRoute, isClimb, isSpeed);
         elevationChart.setRoute(activeRoute);
         updateRouteStatsUI(activeRoute);
         renderWarningsUI(activeRoute);
+        renderEditWaypointList();
+        if (typeof updateHUD === "function") updateHUD(playbackIndex);
 
         appendChatMessage(`Added and snapped ${response.stations.length} milestones onto the route successfully!`, "assistant");
         showToast("Route augmented successfully.");
@@ -6458,15 +6777,62 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
       if (!activeDialogWpt) return;
       if (facetName) facetName.value = activeDialogWpt.name || "";
       const st = activeDialogWpt.extensions?.station || {};
+      const passes = Array.isArray(st.passes) ? st.passes : [];
+
+      // Edit whichever pass the user is currently viewing instead of always targeting pass 0.
+      let editPassIdx = 0;
+      if (passes.length > 0 && activeDialogPassNum !== null) {
+        const byNum = passes.findIndex((p) => p.num === activeDialogPassNum);
+        if (byNum !== -1) editPassIdx = byNum;
+      } else if (passes.length > 0 && activeDialogPassDist !== null) {
+        let minDiff = Infinity;
+        passes.forEach((p, idx) => {
+          const diff = Math.abs((p.dist_m || 0) - activeDialogPassDist);
+          if (diff < minDiff) {
+            minDiff = diff;
+            editPassIdx = idx;
+          }
+        });
+      }
+      activeFacetsPassIdx = editPassIdx;
+      const editPass = passes[editPassIdx] || null;
+
       if (facetType) facetType.value = st.type || "water";
-      if (facetArrive) facetArrive.value = st.passes?.[0]?.target_arrival || "";
+      const passSuffix = passes.length > 1 && editPass ? ` (PASS ${editPass.num})` : "";
+      if (facetArriveLabel) facetArriveLabel.textContent = `TARGET ARRIVAL${passSuffix}`;
+      if (facetNotesLabel) facetNotesLabel.textContent = `RUNNER NOTES / STRETCH STRATEGY${passSuffix}`;
+      if (facetArrive) facetArrive.value = editPass?.target_arrival || "";
       if (facetSrvWater) facetSrvWater.checked = !!st.services?.water;
       if (facetSrvFood) facetSrvFood.checked = !!st.services?.food;
       if (facetSrvToilets) facetSrvToilets.checked = !!st.services?.toilets;
       if (facetSrvMedical) facetSrvMedical.checked = !!st.services?.medical;
       if (facetAccDropbag) facetAccDropbag.checked = !!st.accessibility?.drop_bag_allowed;
       if (facetAccCrew) facetAccCrew.checked = !!st.accessibility?.crew_allowed;
-      if (facetNotes) facetNotes.value = st.passes?.[0]?.stretch_strategy || "";
+
+      if (passes.length > 1 && facetPassPacerSection && facetPassPacerList) {
+        if (facetAccPacerLabel) facetAccPacerLabel.classList.add("hidden");
+        facetPassPacerSection.classList.remove("hidden");
+        facetPassPacerList.replaceChildren();
+        passes.forEach((pass, idx) => {
+          const pillLabel = document.createElement("label");
+          pillLabel.style.cssText = "display: flex; align-items: center; gap: 4px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.15); padding: 4px 8px; border-radius: 12px; cursor: pointer; font-size: 11px;";
+          const checkbox = document.createElement("input");
+          checkbox.type = "checkbox";
+          checkbox.dataset.passIndex = String(idx);
+          checkbox.checked = isPacerAllowedForPass(activeDialogWpt, pass);
+          const visitName = pass.label ? `Pass ${pass.num} (${pass.label})` : `Pass ${pass.num}`;
+          pillLabel.appendChild(checkbox);
+          pillLabel.appendChild(document.createTextNode(` 🏃 ${visitName}`));
+          facetPassPacerList.appendChild(pillLabel);
+        });
+      } else {
+        if (facetAccPacerLabel) facetAccPacerLabel.classList.remove("hidden");
+        if (facetAccPacer) facetAccPacer.checked = isPacerAllowedForPass(activeDialogWpt, editPass);
+        if (facetPassPacerSection) facetPassPacerSection.classList.add("hidden");
+        if (facetPassPacerList) facetPassPacerList.replaceChildren();
+      }
+
+      if (facetNotes) facetNotes.value = editPass?.stretch_strategy || "";
 
       if (poiFacetsModal) poiFacetsModal.classList.remove("hidden");
     });
@@ -6488,23 +6854,47 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
       }
       const st = activeDialogWpt.extensions.station;
       st.type = facetType ? facetType.value : "water";
+      // Spread existing service/accessibility objects so unexposed fields (hot_food, sleep_area, vehicle_tier, etc.) survive saves.
       st.services = {
+        ...(st.services || {}),
         water: facetSrvWater ? facetSrvWater.checked : false,
         food: facetSrvFood ? facetSrvFood.checked : false,
         toilets: facetSrvToilets ? facetSrvToilets.checked : false,
         medical: facetSrvMedical ? facetSrvMedical.checked : false
       };
       st.accessibility = {
+        ...(st.accessibility || {}),
         drop_bag_allowed: facetAccDropbag ? facetAccDropbag.checked : false,
         crew_allowed: facetAccCrew ? facetAccCrew.checked : false
       };
-      if (!st.passes) st.passes = [];
-      if (!st.passes[0]) st.passes[0] = { num: 1, dist_m: activeDialogWpt.dist_m };
-      st.passes[0].target_arrival = facetArrive ? facetArrive.value : "";
-      st.passes[0].stretch_strategy = facetNotes ? facetNotes.value : "";
+      if (!Array.isArray(st.passes)) st.passes = [];
+      if (st.passes.length === 0) st.passes.push({ num: 1, dist_m: activeDialogWpt.dist_m });
+      const editPassIdx = activeFacetsPassIdx >= 0 && activeFacetsPassIdx < st.passes.length ? activeFacetsPassIdx : 0;
+      st.passes[editPassIdx].target_arrival = facetArrive ? facetArrive.value : "";
+      st.passes[editPassIdx].stretch_strategy = facetNotes ? facetNotes.value : "";
+
+      if (st.passes.length > 1 && facetPassPacerList) {
+        const checkboxes = facetPassPacerList.querySelectorAll('input[type="checkbox"][data-pass-index]');
+        checkboxes.forEach((cb) => {
+          const idx = parseInt(cb.dataset.passIndex, 10);
+          if (Number.isInteger(idx) && st.passes[idx]) {
+            st.passes[idx].pacer_allowed = cb.checked;
+          }
+        });
+        syncStationPacerAccessibility(st);
+      } else {
+        const pacerAllowed = facetAccPacer ? facetAccPacer.checked : Boolean(st.accessibility.pacer_allowed);
+        st.accessibility.pacer_allowed = pacerAllowed;
+        st.passes[0].pacer_allowed = pacerAllowed;
+      }
 
       if (poiFacetsModal) poiFacetsModal.classList.add("hidden");
-      showPoiDetailDialog(activeDialogWpt, activeDialogWpt.closestTrackpointIndex, activeDialogWpt.dist_m, true);
+      const refreshDist = st.passes[editPassIdx]?.dist_m ?? activeDialogPassDist ?? activeDialogWpt.dist_m;
+      const refreshIdx = activeRoute?.trackpoints?.length
+        ? findClosestTrackpointIndexByDist(activeRoute.trackpoints, refreshDist)
+        : activeDialogWpt.closestTrackpointIndex;
+      showPoiDetailDialog(activeDialogWpt, refreshIdx, refreshDist, false);
+      renderEditWaypointList();
       saveActiveRouteState();
       showToast("Aid Station Facets Saved!");
     });
@@ -6531,11 +6921,13 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
       playbackDistance = 0;
       playbackElapsedSec = 0;
       lastPausedPoiIndex = -1;
+      lastPausedPoiId = null;
       closePoiDetailDialog(false);
 
       if (activeRoute) {
         if (mapController) {
-          mapController.syncToTrackpoint(0, true);
+          mapController.syncToTrackpoint(0, true, { range: SWOOP_MIN_RANGE_M, heading: getForwardHeading(0, true) });
+          displayActiveCameraRange(SWOOP_MIN_RANGE_M);
         }
         elevationChart.progressIndex = 0;
         elevationChart.hoverIdx = -1;
@@ -6701,11 +7093,7 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
 
   if (closePreviewPoiBtn) {
     closePreviewPoiBtn.addEventListener("click", () => {
-      if (previewPoiBanner) previewPoiBanner.classList.add("hidden");
-      if (autoResumeTimeout) {
-        clearTimeout(autoResumeTimeout);
-        autoResumeTimeout = null;
-      }
+      hidePreviewPoiBanner();
       if (pauseDuration > 0 && !isPlaying) {
         startPlayback();
       }
@@ -6785,11 +7173,37 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
 
         // Refresh POI static details panel view
         if (activeDialogWpt) {
-          showPoiDetailDialog(activeDialogWpt, playbackIndex);
+          const matchedPass = activeDialogPassNum !== null
+            ? activeDialogWpt.extensions?.station?.passes?.find((p) => p.num === activeDialogPassNum)
+            : null;
+          const refreshDist = matchedPass?.dist_m ?? activeDialogPassDist ?? activeDialogWpt.dist_m;
+          showPoiDetailDialog(activeDialogWpt, playbackIndex, refreshDist);
         }
 
         showToast("Waypoint details saved successfully.");
         saveActiveRouteState();
+      }
+    });
+  }
+
+  // Direct non-blocking delete button inside Waypoint Details dialog
+  if (poiDialogDeleteBtn) {
+    let dialogDeleteResetTimer = null;
+    poiDialogDeleteBtn.addEventListener("click", () => {
+      if (!activeDialogWpt) return;
+      if (poiDialogDeleteBtn.dataset.confirmPending === "true") {
+        if (dialogDeleteResetTimer) clearTimeout(dialogDeleteResetTimer);
+        poiDialogDeleteBtn.dataset.confirmPending = "false";
+        poiDialogDeleteBtn.textContent = "🗑️ Delete";
+        deleteWaypoint(activeDialogWpt);
+      } else {
+        poiDialogDeleteBtn.dataset.confirmPending = "true";
+        poiDialogDeleteBtn.textContent = "Confirm Delete?";
+        if (dialogDeleteResetTimer) clearTimeout(dialogDeleteResetTimer);
+        dialogDeleteResetTimer = setTimeout(() => {
+          poiDialogDeleteBtn.dataset.confirmPending = "false";
+          poiDialogDeleteBtn.textContent = "🗑️ Delete";
+        }, 4000);
       }
     });
   }
@@ -6864,7 +7278,11 @@ function computeIntelligentPacingAndWeatherPlan(route, opts) {
     lastPausedPoiIndex = playbackIndex; // Prevent immediate repeat of trigger
 
     if (mapController) {
-      mapController.syncToTrackpoint(playbackIndex, true);
+      mapController.syncToTrackpoint(playbackIndex, true, {
+        range: SWOOP_MIN_RANGE_M,
+        heading: getForwardHeading(targetDist, true),
+      });
+      displayActiveCameraRange(SWOOP_MIN_RANGE_M);
     }
     
     elevationChart.progressIndex = playbackIndex;
@@ -7467,11 +7885,7 @@ function setupKeyboardShortcuts() {
       case "Escape":
         // Close overlays and dialogs
         if (previewPoiBanner && !previewPoiBanner.classList.contains("hidden")) {
-          previewPoiBanner.classList.add("hidden");
-          if (autoResumeTimeout) {
-            clearTimeout(autoResumeTimeout);
-            autoResumeTimeout = null;
-          }
+          hidePreviewPoiBanner();
           if (pauseDuration > 0 && !isPlaying) {
             startPlayback();
           }
@@ -7902,7 +8316,7 @@ function renderRunnerSectorsUI() {
 
     item.innerHTML = `
       <div style="display: flex; flex-direction: column; gap: 2px; max-width: 65%;">
-        <span style="font-size: 11px; font-weight: bold; color: #fff;">${idx+1}. ${sec.name}</span>
+        <span style="font-size: 11px; font-weight: bold; color: #fff;">${idx+1}. ${escapeHtml(sec.name)}</span>
         <span style="font-size: 9px; color: var(--text-muted);">${sMi} ➔ ${eMi} ${uUnit} (${(sec.avg_grade||0).toFixed(1)}%)</span>
       </div>
       <div style="display: flex; align-items: center; gap: 6px;">

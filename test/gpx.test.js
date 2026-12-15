@@ -2,11 +2,13 @@ import { test, describe } from "node:test";
 import assert from "node:assert";
 import fs from "node:fs";
 import path from "node:path";
-import { parseGPX, getMetricsForPoint, classifyGradient, computeSectorGradient, calculateWarnings, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, getRunnerProfiles, isDefaultRunnerProfile, DEFAULT_RUNNER_PROFILES, solvePacingTriangle, computeActivityTelemetry, classifyActivityPace, getInterpolatedPointByTime } from "../src/gpx-parser.js";
+import { parseGPX, parseKML, getMetricsForPoint, classifyGradient, computeSectorGradient, calculateWarnings, autoSegmentCourse, solveBackwardPacing, saveRunnerProfile, deleteRunnerProfile, getRunnerProfiles, isDefaultRunnerProfile, DEFAULT_RUNNER_PROFILES, solvePacingTriangle, computeActivityTelemetry, classifyActivityPace, getInterpolatedPointByTime, decodeXmlText, detectWaypointPasses, flattenWaypointPasses, recalculateRouteMetrics, isPacerAllowedForPass, syncStationPacerAccessibility, reconcileCourse, serializeGPX } from "../src/gpx-parser.js";
 import { writeGPX } from "../src/gpx-writer.js";
+import { GEMINI_RESPONSE_SCHEMA } from "../src/gemini-client.js";
 import { getWeatherConditionStyle, getElapsedHoursAtDistance, getWeatherWindowDetails } from "../src/fetch-weather.js";
 import { parseCalibrationTrack, deriveFatigueDecayLambda, buildEmpiricalProfile } from "../src/empirical-calibration.js";
 import { classifyPace } from "../src/gradient-bars.js";
+import { Map3DController, computeSwoopCameraRange, computeRangeScaledSpeed, slerpHeading, SWOOP_MIN_RANGE_M, SWOOP_MAX_RANGE_M, DEFAULT_SWOOP_RAMP_DIST_M, SWOOP_SPEED_REF_RANGE_M, METERS_PER_FOOT } from "../src/map-3d.js";
 
 describe("GPX Parser & Writer Tests", () => {
   
@@ -1042,7 +1044,447 @@ describe("GPX Parser & Writer Tests", () => {
       assert.strictEqual(route.hasTimestamps, true);
       assert.ok(route.totalDurationSec > 0);
       assert.ok(route.avgMovingSpeedMps > 0.5 && route.avgMovingSpeedMps < 6.0);
+      assert.strictEqual(route.name, "2024 Leadville Marathon");
     }
+  });
+
+  test("Decodes XML/HTML entities and unwraps CDATA without double-decoding across GPX/KML round-trips", () => {
+    assert.strictEqual(decodeXmlText("AS#3 &amp; 7Jarosa "), "AS#3 & 7Jarosa");
+    assert.strictEqual(decodeXmlText("<![CDATA[Creede 100 2025]]>"), "Creede 100 2025");
+    assert.strictEqual(decodeXmlText("Mike&apos;s &quot;A&amp;B&quot; &#39;Run&#x26;Climb&#39;"), `Mike's "A&B" 'Run&Climb'`);
+    // Single-pass decoding must not recursively decode double-escaped text
+    assert.strictEqual(decodeXmlText("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
+
+    const entityGpx = `<?xml version="1.0" encoding="utf-8"?>
+<gpx version="1.1" creator="Test" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata>
+    <name><![CDATA[Creede 100 &amp; Beyond]]></name>
+    <desc>Course &amp; Notes &lt;High Altitude&gt;</desc>
+  </metadata>
+  <wpt lat="37.9285" lon="-107.2503">
+    <name>AS#3 &amp; 7Jarosa </name>
+    <desc>Water &amp; Hot Food</desc>
+  </wpt>
+  <trk>
+    <name><![CDATA[Main Loop &amp; Spur]]></name>
+    <trkseg>
+      <trkpt lat="37.9285" lon="-107.2503"><ele>3000</ele></trkpt>
+      <trkpt lat="37.9385" lon="-107.2503"><ele>3100</ele></trkpt>
+    </trkseg>
+  </trk>
+</gpx>`;
+
+    const parsed = parseGPX(entityGpx, "imperial");
+    assert.strictEqual(parsed.name, "Creede 100 & Beyond");
+    assert.strictEqual(parsed.description, "Course & Notes <High Altitude>");
+    assert.strictEqual(parsed.segments[0].name, "Main Loop & Spur");
+    assert.strictEqual(parsed.waypoints[0].name, "AS#3 & 7Jarosa");
+    assert.strictEqual(parsed.waypoints[0].desc, "Water & Hot Food");
+
+    // Round-trip through writeGPX -> parseGPX must stay idempotent (no &amp;amp;)
+    const serialized = writeGPX(parsed);
+    assert.ok(serialized.includes("<name>AS#3 &amp; 7Jarosa</name>"));
+    assert.ok(!serialized.includes("&amp;amp;"));
+    const reparsed = parseGPX(serialized, "imperial");
+    assert.strictEqual(reparsed.waypoints[0].name, "AS#3 & 7Jarosa");
+    assert.strictEqual(reparsed.name, "Creede 100 & Beyond");
+
+    // KML entity & CDATA decoding
+    const kml = `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name><![CDATA[Trail &amp; Ridge]]></name>
+    <Placemark><name>Aid &amp; Water</name><Point><coordinates>-107.2503,37.9285,3000</coordinates></Point></Placemark>
+    <Placemark><LineString><coordinates>-107.2503,37.9285,3000 -107.2503,37.9385,3100</coordinates></LineString></Placemark>
+  </Document>
+</kml>`;
+    const parsedKml = parseKML(kml, "imperial");
+    assert.strictEqual(parsedKml.name, "Trail & Ridge");
+    assert.strictEqual(parsedKml.waypoints[0].name, "Aid & Water");
+  });
+
+  test("Detects both outbound and inbound passes for multi-pass aid stations even when inbound passes closer", () => {
+    // Build a 12 km out-and-back course along lon=-107.0 (each 0.01 deg lat ≈ 1111 m):
+    // Start/Finish at lat=37.80 -> Jarosa at 37.82 -> Bent at 37.84 (outbound offset ~65m west, inbound ~10m) -> Turnaround Lost Trail at 37.86 -> back to 37.80
+    const pts = [];
+    // Outbound 37.80 to 37.86 in 0.005 steps (13 pts)
+    for (let i = 0; i <= 12; i++) {
+      const lat = 37.80 + i * 0.005;
+      // Offset outbound track ~65m west near Bent (lat=37.84) to mirror Creede 100 geometry
+      const lon = Math.abs(lat - 37.84) < 0.001 ? -107.00074 : -107.0000;
+      const ele = 3000 + i * 40;
+      pts.push({ lat, lon, ele });
+    }
+    // Inbound 37.855 back to 37.80 (12 pts) passing right next to Bent (~10m)
+    for (let i = 11; i >= 0; i--) {
+      const lat = 37.80 + i * 0.005;
+      const lon = Math.abs(lat - 37.84) < 0.001 ? -107.00011 : -107.0000;
+      const ele = 3000 + i * 40;
+      pts.push({ lat, lon, ele });
+    }
+
+    const trkXml = pts.map(p => `      <trkpt lat="${p.lat.toFixed(6)}" lon="${p.lon.toFixed(6)}"><ele>${p.ele}</ele></trkpt>`).join("\n");
+    const outAndBackGpx = `<?xml version="1.0" encoding="utf-8"?>
+<gpx version="1.1" creator="Test" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><name><![CDATA[Out &amp; Back 100]]></name></metadata>
+  <wpt lat="37.8000" lon="-107.0000"><name>Start/Finish</name></wpt>
+  <wpt lat="37.8200" lon="-107.0000"><name>AS#3 &amp; 7 Jarosa</name></wpt>
+  <wpt lat="37.8400" lon="-107.0000"><name>AS#4 &amp; 6 Bent</name></wpt>
+  <wpt lat="37.8600" lon="-107.0000"><name>AS#5 Lost Trail</name></wpt>
+  <wpt lat="37.8100" lon="-107.0000"><name>Bender Creek</name></wpt>
+  <trk><trkseg>\n${trkXml}\n  </trkseg></trk>
+</gpx>`;
+
+    const route = parseGPX(outAndBackGpx, "imperial");
+    const bent = route.waypoints.find(w => w.name === "AS#4 & 6 Bent");
+    assert.ok(bent, "Bent waypoint should exist with decoded ampersand");
+    assert.strictEqual(bent.extensions.station.type, "segmenting");
+    assert.strictEqual(bent.extensions.station.subtype, "aid_station");
+    assert.strictEqual(bent.sym, "icons/aid_station.svg");
+    assert.strictEqual(bent.extensions.station.passes.length, 2, "Bent must have both outbound and inbound passes");
+    assert.strictEqual(bent.extensions.station.passes[0].label, "Outbound");
+    assert.strictEqual(bent.extensions.station.passes[1].label, "Inbound");
+    assert.ok(bent.extensions.station.passes[0].dist_m < bent.extensions.station.passes[1].dist_m);
+
+    // Start/Finish must have both Start (0 m) and Finish (end of course) passes
+    const sf = route.waypoints.find(w => w.name === "Start/Finish");
+    assert.strictEqual(sf.extensions.station.passes.length, 2);
+    assert.strictEqual(sf.extensions.station.passes[0].label, "Start");
+    assert.strictEqual(sf.extensions.station.passes[1].label, "Finish");
+
+    // "Bender Creek" contains "end" substring but must NOT be treated as a finish-only waypoint
+    const bender = route.waypoints.find(w => w.name === "Bender Creek");
+    assert.strictEqual(bender.extensions.station.passes.length, 2);
+
+    // Verify chronological flattened passes order: Jarosa Outbound -> Bent Outbound -> Lost Trail -> Bent Inbound -> Jarosa Inbound
+    const aidOrder = flattenWaypointPasses(route)
+      .filter(p => p.wpt.extensions?.station?.subtype === "aid_station")
+      .map(p => p.displayName);
+    assert.deepStrictEqual(aidOrder, [
+      "AS#3 & 7 Jarosa (Outbound)",
+      "AS#4 & 6 Bent (Outbound)",
+      "AS#5 Lost Trail",
+      "AS#4 & 6 Bent (Inbound)",
+      "AS#3 & 7 Jarosa (Inbound)",
+    ]);
+
+    // Verify HUD NEXT AS sees Bent (Outbound) right after Jarosa Outbound, then Lost Trail, then Bent (Inbound)
+    const afterJarosaOutIdx = 5; // lat 37.825 (between Jarosa 37.82 and Bent 37.84)
+    const metricsOut = getMetricsForPoint(route, afterJarosaOutIdx);
+    assert.strictEqual(metricsOut.nextAid.name, "AS#4 & 6 Bent (Outbound)");
+    assert.ok(metricsOut.nextAid.gain_m > 0, "Gain to Bent Outbound must be positive");
+
+    const afterLostTrailIdx = 14; // lat 37.850 heading inbound toward Bent 37.84
+    const metricsIn = getMetricsForPoint(route, afterLostTrailIdx);
+    assert.strictEqual(metricsIn.nextAid.name, "AS#4 & 6 Bent (Inbound)");
+    assert.ok(metricsIn.nextAid.loss_m > 0, "Loss descending to Bent Inbound must be positive");
+
+    // Recalculating route metrics must preserve both Bent passes
+    recalculateRouteMetrics(route);
+    const bentAfterRecalc = route.waypoints.find(w => w.name === "AS#4 & 6 Bent");
+    assert.strictEqual(bentAfterRecalc.extensions.station.passes.length, 2);
+  });
+
+  test("Single-ended Start Line and Finish Line waypoints on a closed loop stay pinned to start and finish", () => {
+    const loopPts = [
+      { lat: 40.00, lon: -105.00, ele: 1600 },
+      { lat: 40.02, lon: -105.00, ele: 1700 },
+      { lat: 40.02, lon: -105.02, ele: 1750 },
+      { lat: 40.00, lon: -105.02, ele: 1650 },
+      { lat: 40.00, lon: -105.00, ele: 1600 },
+    ];
+    const trkXml = loopPts.map(p => `<trkpt lat="${p.lat}" lon="${p.lon}"><ele>${p.ele}</ele></trkpt>`).join("\n");
+    const loopGpx = `<?xml version="1.0" encoding="utf-8"?>
+<gpx version="1.1" creator="Test" xmlns="http://www.topografix.com/GPX/1/1">
+  <wpt lat="40.00" lon="-105.00"><name>Start Line</name></wpt>
+  <wpt lat="40.00" lon="-105.00"><name>Finish Line</name></wpt>
+  <trk><trkseg>${trkXml}</trkseg></trk>
+</gpx>`;
+
+    const route = parseGPX(loopGpx, "imperial");
+    const startWpt = route.waypoints.find(w => w.name === "Start Line");
+    const finishWpt = route.waypoints.find(w => w.name === "Finish Line");
+    assert.strictEqual(startWpt.extensions.station.passes.length, 1);
+    assert.strictEqual(startWpt.dist_m, 0);
+    assert.strictEqual(finishWpt.extensions.station.passes.length, 1);
+    assert.ok(Math.abs(finishWpt.dist_m - route.totalDistance) < 1);
+  });
+
+  test("Creede_100_Enhanced.gpx preserves all 12 passes, per-pass pacer rules, stretch strategies, and 40h race plan", () => {
+    const creedePath = path.resolve("samples/Creede_100_Enhanced.gpx");
+    assert.ok(fs.existsSync(creedePath), "samples/Creede_100_Enhanced.gpx should exist");
+    const route = parseGPX(fs.readFileSync(creedePath, "utf-8"), "imperial");
+
+    assert.strictEqual(route.name, "Creede 100");
+    assert.strictEqual(route.trackpoints.length, 6167);
+    assert.strictEqual(route.waypoints.length, 8);
+    assert.strictEqual(route.executionPlan.startTime, "2027-07-24T08:00");
+    assert.strictEqual(route.executionPlan.targetDurationHrs, 40);
+
+    const flat = flattenWaypointPasses(route);
+    assert.strictEqual(flat.length, 12);
+    assert.deepStrictEqual(flat.map(p => p.displayName), [
+      "Start/Finish – Creede (Start)",
+      "AS #1 – Oso Creek (AS #1)",
+      "AS #2 & #8 – Spring Creek (AS #2 Outbound)",
+      "AS #3 & #7 – Jarosa (AS #3 Outbound)",
+      "AS #4 & #6 – Bent (AS #4 Outbound)",
+      "AS #5 – Lost Trail (AS #5 Turnaround)",
+      "AS #4 & #6 – Bent (AS #6 Inbound)",
+      "AS #3 & #7 – Jarosa (AS #7 Inbound)",
+      "AS #2 & #8 – Spring Creek (AS #8 Inbound)",
+      "AS #9 – Willow Creek (AS #9)",
+      "AS #10 – McKenzie (AS #10)",
+      "Start/Finish – Creede (Finish)",
+    ]);
+
+    // Spring Creek allows pacers ONLY on inbound pass #8, NOT outbound pass #2, and has separate cutoffs per pass
+    const spring = route.waypoints.find(w => w.id === "as-2-8-spring-creek");
+    assert.strictEqual(spring.extensions.station.accessibility.crew_allowed, true);
+    assert.strictEqual(spring.extensions.station.accessibility.drop_bag_allowed, true);
+    assert.strictEqual(spring.extensions.station.services.toilets, true);
+    assert.strictEqual(spring.extensions.station.passes[0].pacer_allowed, false);
+    assert.strictEqual(spring.extensions.station.passes[0].cutoff_clock, "3:00 PM Sat");
+    assert.strictEqual(spring.extensions.station.passes[0].cutoff_elapsed, "7 hrs");
+    assert.strictEqual(spring.extensions.station.passes[1].pacer_allowed, true);
+    assert.strictEqual(spring.extensions.station.passes[1].cutoff_clock, "12:00 PM Sun");
+    assert.strictEqual(spring.extensions.station.passes[1].cutoff_elapsed, "28 hrs");
+    assert.ok(spring.extensions.station.passes[0].stretch_strategy.includes("24.8 mi"));
+    assert.ok(spring.extensions.station.passes[1].stretch_strategy.includes("80.45 mi"));
+
+    // Lost Trail & Finish cutoffs
+    const lost = route.waypoints.find(w => w.id === "as-5-lost-trail");
+    assert.strictEqual(lost.extensions.station.passes[0].cutoff_clock, "3:00 AM Sun");
+    assert.strictEqual(lost.extensions.station.passes[0].cutoff_elapsed, "19 hrs");
+    assert.strictEqual(lost.extensions.station.services.toilets, true);
+
+    const sf = route.waypoints.find(w => w.id === "creede-start-finish");
+    assert.strictEqual(sf.extensions.station.services.toilets, true);
+    assert.strictEqual(sf.extensions.station.passes[1].cutoff_elapsed, "40 hrs");
+    assert.strictEqual(sf.extensions.station.passes[1].cutoff_clock, "11:59:59 PM Sun");
+
+    // Porta potty availability matches table (Yes: Start/Finish, Spring Creek, Lost Trail, Willow Creek; No: Oso, Jarosa, Bent, McKenzie)
+    const willow = route.waypoints.find(w => w.id === "as-9-willow-creek");
+    const oso = route.waypoints.find(w => w.id === "as-1-oso-creek");
+    const jarosa = route.waypoints.find(w => w.id === "as-3-7-jarosa");
+    const bent = route.waypoints.find(w => w.id === "as-4-6-bent");
+    const mckenzie = route.waypoints.find(w => w.id === "as-10-mckenzie");
+    assert.strictEqual(willow.extensions.station.services.toilets, true);
+    assert.strictEqual(oso.extensions.station.services.toilets, false);
+    assert.strictEqual(jarosa.extensions.station.services.toilets, false);
+    assert.strictEqual(bent.extensions.station.services.toilets, false);
+    assert.strictEqual(mckenzie.extensions.station.services.toilets, false);
+    assert.ok(jarosa.extensions.station.navigation_alert?.prompt.includes("No drops unless absolutely necessary"));
+    assert.ok(bent.extensions.station.navigation_alert?.prompt.includes("No drops unless absolutely necessary"));
+
+    // Verify per-pass pacer_allowed and stretch_strategy survive a writeGPX -> parseGPX round-trip
+    const roundTripped = parseGPX(writeGPX(route), "imperial");
+    const springRt = roundTripped.waypoints.find(w => w.id === "as-2-8-spring-creek");
+    assert.strictEqual(springRt.extensions.station.passes[0].pacer_allowed, false);
+    assert.strictEqual(springRt.extensions.station.passes[1].pacer_allowed, true);
+    assert.strictEqual(springRt.extensions.station.passes[1].stretch_strategy, spring.extensions.station.passes[1].stretch_strategy);
+  });
+
+  test("computeSwoopCameraRange swoops smoothly between 3,000 ft and 20,000 ft around paused aid stations", () => {
+    assert.ok(Math.abs(SWOOP_MIN_RANGE_M - 3000 * METERS_PER_FOOT) < 1e-6);
+    assert.ok(Math.abs(SWOOP_MAX_RANGE_M - 20000 * METERS_PER_FOOT) < 1e-6);
+
+    const stops = [0, 15000, 30000];
+    const ramp = DEFAULT_SWOOP_RAMP_DIST_M; // 2400 m
+
+    // Exact 3,000 ft at start, intermediate aid station, and finish
+    assert.strictEqual(computeSwoopCameraRange(0, { pauseDistancesM: stops }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(15000, { pauseDistancesM: stops }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(30000, { pauseDistancesM: stops }), SWOOP_MIN_RANGE_M);
+
+    // Exact 20,000 ft throughout cruise portion
+    assert.strictEqual(computeSwoopCameraRange(ramp, { pauseDistancesM: stops }), SWOOP_MAX_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(7500, { pauseDistancesM: stops }), SWOOP_MAX_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(15000 - ramp, { pauseDistancesM: stops }), SWOOP_MAX_RANGE_M);
+
+    // S-curve properties: gentle initial slope, steepest at midpoint, gentle flare into cruise
+    const r0 = computeSwoopCameraRange(0, { pauseDistancesM: stops });
+    const rStart = computeSwoopCameraRange(240, { pauseDistancesM: stops });
+    const rMidBefore = computeSwoopCameraRange(1080, { pauseDistancesM: stops });
+    const rMid = computeSwoopCameraRange(1200, { pauseDistancesM: stops });
+    const rMidAfter = computeSwoopCameraRange(1320, { pauseDistancesM: stops });
+    const rEndBefore = computeSwoopCameraRange(2160, { pauseDistancesM: stops });
+    const rEnd = computeSwoopCameraRange(2400, { pauseDistancesM: stops });
+
+    assert.ok(Math.abs(rMid - (SWOOP_MIN_RANGE_M + SWOOP_MAX_RANGE_M) / 2) < 1e-6);
+    const slopeStart = rStart - r0;
+    const slopeMid = rMidAfter - rMidBefore;
+    const slopeEnd = rEnd - rEndBefore;
+    assert.ok(slopeStart > 0 && slopeStart < slopeMid * 0.25, "Ramp-up should start gently");
+    assert.ok(slopeEnd > 0 && slopeEnd < slopeMid * 0.25, "Transition into 20,000 ft should flare smoothly");
+
+    // Exact mirror-image swoop-in approaching next stop
+    const out600 = computeSwoopCameraRange(600, { pauseDistancesM: stops });
+    const in600 = computeSwoopCameraRange(15000 - 600, { pauseDistancesM: stops });
+    assert.ok(Math.abs(out600 - in600) < 1e-6);
+
+    // When not pausing at stops ("No Aid Pause"), swoop out once and hold 20,000 ft past intermediate stations
+    assert.strictEqual(computeSwoopCameraRange(0, { pauseDistancesM: stops, willPauseAtStops: false, departureDistM: 0 }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(15000, { pauseDistancesM: stops, willPauseAtStops: false, departureDistM: 0 }), SWOOP_MAX_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(7500, { pauseDistancesM: stops, willPauseAtStops: false, departureDistM: null }), SWOOP_MAX_RANGE_M);
+
+    // Short leg (< rampDistM): symmetric, 3,000 ft at both ends, scaled peak height below 20,000 ft
+    const shortStops = [0, 1200];
+    const shortMid = computeSwoopCameraRange(600, { pauseDistancesM: shortStops });
+    assert.strictEqual(computeSwoopCameraRange(0, { pauseDistancesM: shortStops }), SWOOP_MIN_RANGE_M);
+    assert.strictEqual(computeSwoopCameraRange(1200, { pauseDistancesM: shortStops }), SWOOP_MIN_RANGE_M);
+    assert.ok(Math.abs(shortMid - (SWOOP_MIN_RANGE_M + (SWOOP_MAX_RANGE_M - SWOOP_MIN_RANGE_M) * 0.5)) < 1e-6);
+  });
+
+  test("Map3DController smoothly aligns heading on departure (180-deg turnaround & 360 wrap) and updates swoop range", () => {
+    // Shortest-arc wrap check
+    const wrapped = slerpHeading(350, 10, 0.5);
+    assert.ok(Math.abs(wrapped - 0) < 1e-6 || Math.abs(wrapped - 360) < 1e-6);
+
+    let stopAnimCalls = 0;
+    const ctrl = new Map3DController({});
+    ctrl.map = {
+      center: { lat: 37.77, lng: -107.35, altitude: 0 },
+      heading: 180,
+      range: SWOOP_MIN_RANGE_M,
+      tilt: 65,
+      stopCameraAnimation() { stopAnimCalls++; },
+    };
+    ctrl.activeRoute = { avgSpacing: 15, trackpoints: [] };
+
+    // Sea-level departure with 180-degree turnaround (180 -> 0)
+    const pt = { index: 0, lat: 37.77, lon: -107.35, ele: 0 };
+    ctrl.prepareForDeparture(pt, 0, SWOOP_MIN_RANGE_M);
+    assert.strictEqual(stopAnimCalls, 1);
+
+    // Step 1 frame (1/60s): should begin turning smoothly, not snap instantly to 0
+    ctrl.updateCamera(pt, 0, 5, { targetRange: SWOOP_MAX_RANGE_M, dt: 1 / 60 });
+    const diffAfter1Frame = Math.min(ctrl.map.heading, 360 - ctrl.map.heading);
+    assert.ok(diffAfter1Frame > 140 && diffAfter1Frame < 175, `Expected smooth initial turn, got heading=${ctrl.map.heading}`);
+
+    // Step 1.5s total: heading should align closely with 0 deg departure direction and range should approach 20,000 ft
+    for (let i = 0; i < 89; i++) {
+      ctrl.updateCamera(pt, 0, 5, { targetRange: SWOOP_MAX_RANGE_M, dt: 1 / 60 });
+    }
+    const diffAfter1500ms = Math.min(ctrl.map.heading, 360 - ctrl.map.heading);
+    assert.ok(diffAfter1500ms < 8, `Expected departure alignment within 8 deg, got diff=${diffAfter1500ms}`);
+    assert.ok(Math.abs(ctrl.map.range - SWOOP_MAX_RANGE_M) < 50, `Expected range near 20,000 ft, got ${ctrl.map.range}`);
+    assert.ok(ctrl.headingAlignRemainingSec < 1e-12, `Expected alignment timer elapsed, got ${ctrl.headingAlignRemainingSec}`);
+  });
+
+  test("computeRangeScaledSpeed scales linearly with camera range and clamps extremes safely", () => {
+    const base = 500;
+    assert.strictEqual(computeRangeScaledSpeed(base, SWOOP_SPEED_REF_RANGE_M), 500);
+
+    const atClose = computeRangeScaledSpeed(base, SWOOP_MIN_RANGE_M);
+    const atCruise = computeRangeScaledSpeed(base, SWOOP_MAX_RANGE_M);
+    assert.ok(atClose < base, "Speed should slow down when zoomed in to 3,000 ft");
+    assert.ok(atCruise > base, "Speed should increase when zoomed out to 20,000 ft");
+    assert.ok(Math.abs(atCruise / atClose - 20000 / 3000) < 1e-9, "Speed ratio should match range ratio");
+
+    // Clamping and invalid inputs
+    assert.strictEqual(computeRangeScaledSpeed(base, 1), base * 0.2);
+    assert.strictEqual(computeRangeScaledSpeed(base, 1e6), base * 8.0);
+    assert.strictEqual(computeRangeScaledSpeed(base, 0), base);
+    assert.strictEqual(computeRangeScaledSpeed(base, NaN), base);
+    assert.strictEqual(computeRangeScaledSpeed(0, SWOOP_MAX_RANGE_M), 0);
+  });
+
+  test("Per-pass pacer resolution, sync, reconciliation, serialization, and Gemini schema support second-visit-only rules", () => {
+    // 1. Explicit per-pass booleans override station-level accessibility; omitted passes inherit it
+    const wpt = {
+      extensions: {
+        station: {
+          accessibility: { pacer_allowed: true },
+          passes: [
+            { num: 1, dist_m: 10000, label: "Outbound", pacer_allowed: false },
+            { num: 2, dist_m: 40000, label: "Inbound", pacer_allowed: true },
+          ],
+        },
+      },
+    };
+    assert.strictEqual(isPacerAllowedForPass(wpt, wpt.extensions.station.passes[0]), false);
+    assert.strictEqual(isPacerAllowedForPass(wpt, wpt.extensions.station.passes[1]), true);
+    assert.strictEqual(isPacerAllowedForPass(wpt, { num: 3, dist_m: 50000 }), true);
+
+    // 2. syncStationPacerAccessibility materializes omitted sibling defaults before flipping station-level true
+    const partialStation = {
+      accessibility: { pacer_allowed: false },
+      passes: [
+        { num: 1, dist_m: 10000 },
+        { num: 2, dist_m: 40000, pacer_allowed: true },
+      ],
+    };
+    syncStationPacerAccessibility(partialStation);
+    assert.strictEqual(partialStation.passes[0].pacer_allowed, false);
+    assert.strictEqual(partialStation.passes[1].pacer_allowed, true);
+    assert.strictEqual(partialStation.accessibility.pacer_allowed, true);
+
+    // All-false passes clear station-level summary; legacy stations without per-pass flags stay intact
+    partialStation.passes[1].pacer_allowed = false;
+    syncStationPacerAccessibility(partialStation);
+    assert.strictEqual(partialStation.accessibility.pacer_allowed, false);
+
+    const legacyStation = { accessibility: { pacer_allowed: true }, passes: [{ num: 1, dist_m: 1000 }] };
+    syncStationPacerAccessibility(legacyStation);
+    assert.strictEqual(legacyStation.passes[0].pacer_allowed, undefined);
+    assert.strictEqual(legacyStation.accessibility.pacer_allowed, true);
+
+    // 3. flattenWaypointPasses reflects Creede 100 Spring Creek outbound=false, inbound=true
+    const creede = parseGPX(fs.readFileSync(path.resolve("samples/Creede_100_Enhanced.gpx"), "utf-8"), "imperial");
+    const flatCreede = flattenWaypointPasses(creede);
+    const as2 = flatCreede.find((e) => e.label === "AS #2 Outbound");
+    const as8 = flatCreede.find((e) => e.label === "AS #8 Inbound");
+    assert.strictEqual(as2.pacer_allowed, false);
+    assert.strictEqual(as8.pacer_allowed, true);
+
+    // 4. reconcileCourse preserves per-pass pacer_allowed across dedup, unsorted input, and coordinate_override
+    const outAndBackTrack = [];
+    const latStep = 0.005; // ~556 m per step
+    for (let i = 0; i <= 10; i++) outAndBackTrack.push({ lat: 38.0 + i * latStep, lon: -107.0, ele: 3000 });
+    for (let i = 9; i >= 0; i--) outAndBackTrack.push({ lat: 38.0 + i * latStep, lon: -107.0, ele: 3000 });
+    const mockRoute = { name: "OutAndBack", trackpoints: outAndBackTrack, waypoints: [], warnings: [] };
+    recalculateRouteMetrics(mockRoute);
+
+    reconcileCourse(mockRoute, {
+      stations: [
+        {
+          id: "mid-aid",
+          name: "Mid Aid",
+          type: "segmenting",
+          subtype: "aid_station",
+          coordinate_override: { lat: 38.0 + 3 * latStep, lon: -107.0 },
+          accessibility: { crew_allowed: true, pacer_allowed: false },
+          passes: [
+            { num: 2, dist_m: 9400, label: "Inbound", pacer_allowed: true, stretch_strategy: "Pick up pacer" },
+            { num: 1, dist_m: 1670, label: "Outbound" },
+            { num: 1, dist_m: 1672, pacer_allowed: false, stretch_strategy: "No pacer yet" },
+          ],
+        },
+      ],
+    }, "imperial");
+
+    const midWpt = mockRoute.waypoints.find((w) => w.id === "mid-aid");
+    assert.ok(midWpt, "Reconciled station should exist");
+    assert.strictEqual(midWpt.extensions.station.passes.length, 2);
+    assert.strictEqual(midWpt.extensions.station.passes[0].pacer_allowed, false);
+    assert.strictEqual(midWpt.extensions.station.passes[0].stretch_strategy, "No pacer yet");
+    assert.strictEqual(midWpt.extensions.station.passes[1].pacer_allowed, true);
+    assert.strictEqual(midWpt.extensions.station.passes[1].stretch_strategy, "Pick up pacer");
+    assert.strictEqual(midWpt.extensions.station.accessibility.pacer_allowed, true);
+
+    // 5. serializeGPX preserves per-pass pacer_allowed and stretch_strategy
+    const reparsed = parseGPX(serializeGPX(mockRoute), "imperial");
+    const midReparsed = reparsed.waypoints.find((w) => w.id === "mid-aid");
+    assert.strictEqual(midReparsed.extensions.station.passes[0].pacer_allowed, false);
+    assert.strictEqual(midReparsed.extensions.station.passes[1].pacer_allowed, true);
+    assert.strictEqual(midReparsed.extensions.station.passes[1].stretch_strategy, "Pick up pacer");
+
+    // 6. Gemini response schema supports per-pass pacer_allowed
+    assert.deepStrictEqual(
+      GEMINI_RESPONSE_SCHEMA.properties.stations.items.properties.passes.items.properties.pacer_allowed,
+      { type: "BOOLEAN" }
+    );
   });
 
 });

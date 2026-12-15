@@ -188,13 +188,41 @@ export function recalculateRouteMetrics(route) {
     route.segments[0].endDist = totalDistance;
   }
 
-  // Re-snap waypoints
+  // Re-snap waypoints and refresh multi-pass distances so relocating or deleting
+  // a waypoint keeps out-and-back / multi-loop pass mileages synchronized.
   route.waypoints.forEach((wpt) => {
-    const snapped = snapToRouteSegments(route, { lat: wpt.lat, lng: wpt.lon });
-    if (snapped) {
-      wpt.ele = snapped.ele;
-      wpt.dist_m = snapped.dist_m;
-      wpt.closestTrackpointIndex = snapped.closestTrackpointIndex;
+    const nameLower = (wpt.name || "").toLowerCase();
+    const symLower = (wpt.sym || "").toLowerCase();
+    const isStart = nameLower.includes("start") || symLower.includes("start");
+    const isFinish = nameLower.includes("finish") || /\bend\b/.test(nameLower) || symLower.includes("finish") || /\bend\b/.test(symLower);
+    const passMode = (isStart && !isFinish) ? "first" : (isFinish && !isStart) ? "last" : "all";
+
+    const detected = detectWaypointPasses(pts, wpt.lat, wpt.lon, { passMode });
+    if (detected.length > 0) {
+      const primary = detected[0];
+      wpt.closestTrackpointIndex = primary.idx;
+      wpt.dist_m = primary.dist_m;
+      wpt.ele = pts[primary.idx]?.ele ?? wpt.ele;
+
+      if (wpt.extensions?.station) {
+        const existingPasses = wpt.extensions.station.passes || [];
+        wpt.extensions.station.passes = detected.map((d, index) => {
+          const prev = existingPasses[index];
+          return {
+            ...(prev || {}),
+            num: index + 1,
+            dist_m: d.dist_m,
+            label: prev?.label || buildDefaultPassLabel(index, detected.length, isStart, isFinish),
+          };
+        });
+      }
+    } else {
+      const snapped = snapToRouteSegments(route, { lat: wpt.lat, lng: wpt.lon });
+      if (snapped) {
+        wpt.ele = snapped.ele;
+        wpt.dist_m = snapped.dist_m;
+        wpt.closestTrackpointIndex = snapped.closestTrackpointIndex;
+      }
     }
   });
 
@@ -609,6 +637,327 @@ function extractPointsFromXml(xmlText, tagName) {
   return pts;
 }
 
+const NAMED_XML_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: "\"",
+  apos: "'",
+  nbsp: " ",
+};
+
+/**
+ * Unwraps XML `<![CDATA[...]]>` wrappers and decodes XML/HTML character
+ * entities in a single pass.
+ *
+ * Why a single-pass regex instead of chained `.replace()` calls?
+ * Chained replacements double-decode strings like `&amp;lt;` into `<`, corrupting
+ * literal entity text. A single-pass match decodes each entity token exactly once
+ * while safely validating numeric code points against the Unicode scalar range.
+ *
+ * @param {string} rawText Raw text extracted from an XML tag or attribute
+ * @returns {string} Clean, trimmed plain text
+ */
+export function decodeXmlText(rawText) {
+  if (rawText === null || rawText === undefined) return "";
+  let text = String(rawText).trim();
+  if (!text) return "";
+
+  if (text.includes("<![CDATA[")) {
+    text = text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").trim();
+  }
+
+  return text
+    .replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (fullMatch, token) => {
+      if (token[0] === "#") {
+        const isHex = token[1] === "x" || token[1] === "X";
+        const codePoint = parseInt(token.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+        if (Number.isInteger(codePoint) && codePoint > 0 && codePoint <= 0x10FFFF) {
+          try {
+            return String.fromCodePoint(codePoint);
+          } catch {
+            return fullMatch;
+          }
+        }
+        return fullMatch;
+      }
+      const lower = token.toLowerCase();
+      return Object.prototype.hasOwnProperty.call(NAMED_XML_ENTITIES, lower)
+        ? NAMED_XML_ENTITIES[lower]
+        : fullMatch;
+    })
+    .trim();
+}
+
+/**
+ * Builds a sensible default label for a detected waypoint pass based on pass
+ * position and whether the waypoint represents a start/finish location.
+ *
+ * @param {number} index Zero-based pass index
+ * @param {number} totalPasses Total number of detected passes
+ * @param {boolean} isStart Whether the waypoint name/symbol denotes Start
+ * @param {boolean} isFinish Whether the waypoint name/symbol denotes Finish
+ * @returns {string} Pass label (e.g. "Start", "Finish", "Outbound", "Inbound", or "Pass N")
+ */
+function buildDefaultPassLabel(index, totalPasses, isStart, isFinish) {
+  if (totalPasses <= 1) {
+    if (isStart) return "Start";
+    if (isFinish) return "End";
+    return "";
+  }
+  if (isStart && isFinish) {
+    if (index === 0) return "Start";
+    if (index === totalPasses - 1) return "Finish";
+    return `Pass ${index + 1}`;
+  }
+  if (totalPasses === 2) {
+    return index === 0 ? "Outbound" : "Inbound";
+  }
+  return `Pass ${index + 1}`;
+}
+
+/**
+ * Detects every distinct pass where a route track visits a physical waypoint.
+ *
+ * Why scan contiguous proximity windows instead of taking only the single
+ * global closest trackpoint?
+ * On out-and-back and multi-loop courses, a runner visits the same physical aid
+ * station multiple times (e.g., "AS#4 & 6 Bent" passes within 67 m outbound and
+ * 12 m inbound). Taking only the global minimum snaps the station to whichever
+ * pass is spatially closer and silently skips the other pass. Scanning contiguous
+ * windows also handles endpoints (`idx === 0`, `idx === N - 1`) and flat GPS
+ * plateaus where strict 3-point local-minimum tests (`curr < prev && curr < next`)
+ * miss valid passes.
+ *
+ * @param {Array<Object>} trackpoints Cumulative trackpoint array
+ * @param {number} lat Waypoint latitude
+ * @param {number} lon Waypoint longitude
+ * @param {Object} [options]
+ * @param {number} [options.thresholdM=200] Max spatial distance (meters) to count as a pass
+ * @param {number} [options.minPassSeparationM=2000] Minimum along-track separation (meters) between distinct passes
+ * @param {"all"|"first"|"last"} [options.passMode="all"] Restrict single-ended start/finish waypoints on loops
+ * @returns {Array<{idx: number, dist_m: number, spatial_dist: number}>}
+ */
+export function detectWaypointPasses(trackpoints, lat, lon, options = {}) {
+  if (!trackpoints || trackpoints.length === 0) return [];
+  const {
+    thresholdM = 200,
+    minPassSeparationM = 2000,
+    passMode = "all",
+  } = options;
+
+  // Step 1: Collect the closest point inside every contiguous window within thresholdM.
+  const rawPasses = [];
+  let currentBest = null;
+
+  for (let i = 0; i < trackpoints.length; i++) {
+    const pt = trackpoints[i];
+    const spatialDist = haversine(lat, lon, pt.lat, pt.lon);
+    if (spatialDist <= thresholdM) {
+      if (!currentBest || spatialDist < currentBest.spatial_dist) {
+        currentBest = { idx: i, dist_m: pt.dist_m || 0, spatial_dist: spatialDist };
+      }
+    } else if (currentBest) {
+      rawPasses.push(currentBest);
+      currentBest = null;
+    }
+  }
+  if (currentBest) {
+    rawPasses.push(currentBest);
+  }
+
+  // Step 2: Merge closely spaced proximity windows (such as switchbacks near an
+  // aid station) within minPassSeparationM along the track, keeping the closer hit.
+  const mergedPasses = [];
+  for (const pass of rawPasses) {
+    if (mergedPasses.length === 0) {
+      mergedPasses.push(pass);
+    } else {
+      const last = mergedPasses[mergedPasses.length - 1];
+      if (pass.dist_m - last.dist_m < minPassSeparationM) {
+        if (pass.spatial_dist < last.spatial_dist) {
+          mergedPasses[mergedPasses.length - 1] = pass;
+        }
+      } else {
+        mergedPasses.push(pass);
+      }
+    }
+  }
+
+  // Step 3: Fallback when a waypoint sits farther than thresholdM from every trackpoint.
+  if (mergedPasses.length === 0) {
+    const startIdx = passMode === "last" ? Math.floor(trackpoints.length / 2) : 0;
+    let bestIdx = startIdx;
+    let bestDist = Infinity;
+    for (let i = startIdx; i < trackpoints.length; i++) {
+      const d = haversine(lat, lon, trackpoints[i].lat, trackpoints[i].lon);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return [{ idx: bestIdx, dist_m: trackpoints[bestIdx].dist_m || 0, spatial_dist: bestDist }];
+  }
+
+  // Step 4: Keep only the intended pass for strictly start-only or finish-only waypoints.
+  if (passMode === "first") {
+    return [mergedPasses[0]];
+  }
+  if (passMode === "last") {
+    return [mergedPasses[mergedPasses.length - 1]];
+  }
+  return mergedPasses;
+}
+
+/**
+ * Binary-searches trackpoints for the index whose cumulative `dist_m` is closest
+ * to `targetDistM`.
+ *
+ * @param {Array<Object>} trackpoints Sorted cumulative trackpoints
+ * @param {number} targetDistM Target cumulative distance in meters
+ * @returns {number} Closest trackpoint index
+ */
+export function findClosestTrackpointIndexByDist(trackpoints, targetDistM) {
+  if (!trackpoints || trackpoints.length === 0) return 0;
+  let low = 0;
+  let high = trackpoints.length - 1;
+  let closestIdx = 0;
+  let minDiff = Infinity;
+
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const midDist = trackpoints[mid].dist_m || 0;
+    const diff = Math.abs(midDist - targetDistM);
+    if (diff < minDiff) {
+      minDiff = diff;
+      closestIdx = mid;
+    }
+    if (midDist < targetDistM) {
+      low = mid + 1;
+    } else if (midDist > targetDistM) {
+      high = mid - 1;
+    } else {
+      return mid;
+    }
+  }
+  return closestIdx;
+}
+
+/**
+ * Flattens all route waypoints into individual chronological pass entries.
+ *
+ * Why flatten passes instead of iterating `route.waypoints` directly?
+ * A single physical `<wpt>` on an out-and-back or multi-loop course can be
+ * visited multiple times at distinct course distances. Flattening into sorted
+ * pass records guarantees that HUD NEXT AS, neighbor stats, longest-gap metrics,
+ * course segmentation, and waypoint cycling visit every outbound and inbound pass.
+ *
+ * @param {Object} route Parsed route object
+ * @returns {Array<Object>} Chronologically sorted pass entries
+ */
+export function flattenWaypointPasses(route) {
+  if (!route || !Array.isArray(route.waypoints) || route.waypoints.length === 0) {
+    return [];
+  }
+  const trackpoints = route.trackpoints || [];
+  const entries = [];
+
+  route.waypoints.forEach((wpt, wptIndex) => {
+    const passes = wpt.extensions?.station?.passes || [];
+    if (passes.length > 0) {
+      passes.forEach((pass, passIdx) => {
+        const dist_m = Number.isFinite(pass.dist_m) ? pass.dist_m : (wpt.dist_m || 0);
+        const label = pass.label || "";
+        const num = pass.num || (passIdx + 1);
+        const hasDistinctLabel = label && label.toLowerCase() !== (wpt.name || "").toLowerCase();
+        const displayName = hasDistinctLabel
+          ? `${wpt.name} (${label})`
+          : (passes.length > 1 ? `${wpt.name} (Pass ${num})` : wpt.name);
+
+        entries.push({
+          wpt,
+          wptIndex,
+          pass,
+          passNum: num,
+          dist_m,
+          closestTrackpointIndex: trackpoints.length > 0
+            ? findClosestTrackpointIndexByDist(trackpoints, dist_m)
+            : (wpt.closestTrackpointIndex || 0),
+          label,
+          displayName,
+          target_arrival: pass.target_arrival || "",
+          cutoff_clock: pass.cutoff_clock || null,
+          cutoff_elapsed: pass.cutoff_elapsed || null,
+          stretch_strategy: pass.stretch_strategy || "",
+          pacer_allowed: isPacerAllowedForPass(wpt, pass),
+        });
+      });
+    } else {
+      const dist_m = wpt.dist_m || 0;
+      entries.push({
+        wpt,
+        wptIndex,
+        pass: null,
+        passNum: null,
+        dist_m,
+        closestTrackpointIndex: wpt.closestTrackpointIndex !== undefined
+          ? wpt.closestTrackpointIndex
+          : findClosestTrackpointIndexByDist(trackpoints, dist_m),
+        label: "",
+        displayName: wpt.name,
+        target_arrival: "",
+        cutoff_clock: null,
+        cutoff_elapsed: null,
+        stretch_strategy: "",
+        pacer_allowed: isPacerAllowedForPass(wpt, null),
+      });
+    }
+  });
+
+  entries.sort((a, b) => a.dist_m - b.dist_m);
+  return entries;
+}
+
+/**
+ * Resolves whether a pacer is allowed on a specific visit to a waypoint.
+ * An explicit boolean `pacer_allowed` on the pass overrides the station-level
+ * accessibility flag so out-and-back and multi-loop stations can permit pacers
+ * on one visit (such as the inbound pass) without enabling every visit.
+ *
+ * @param {Object} wpt Waypoint object
+ * @param {Object|null} [pass=null] Specific pass entry from `station.passes`
+ * @returns {boolean} True when pacers are allowed on that visit
+ */
+export function isPacerAllowedForPass(wpt, pass = null) {
+  if (pass && typeof pass.pacer_allowed === "boolean") {
+    return pass.pacer_allowed;
+  }
+  return Boolean(wpt?.extensions?.station?.accessibility?.pacer_allowed);
+}
+
+/**
+ * Synchronizes `station.accessibility.pacer_allowed` with explicit per-pass
+ * `pacer_allowed` flags whenever at least one pass declares one.
+ * Omitted sibling passes first inherit the prior station-level flag so raising
+ * the station summary to true does not silently enable visits that disallowed
+ * pacers. Legacy stations without per-pass flags are left untouched.
+ *
+ * @param {Object} station Station extension object
+ */
+export function syncStationPacerAccessibility(station) {
+  if (!station || !Array.isArray(station.passes) || station.passes.length === 0) return;
+  const hasExplicitPassFlag = station.passes.some((p) => typeof p?.pacer_allowed === "boolean");
+  if (!hasExplicitPassFlag) return;
+  if (!station.accessibility) station.accessibility = {};
+  const priorStationDefault = Boolean(station.accessibility.pacer_allowed);
+  station.passes.forEach((p) => {
+    if (p && typeof p.pacer_allowed !== "boolean") {
+      p.pacer_allowed = priorStationDefault;
+    }
+  });
+  station.accessibility.pacer_allowed = station.passes.some((p) => p?.pacer_allowed === true);
+}
+
 /**
  * Parses GPX XML content into a structured route object.
  * @param {string} gpxText Raw GPX XML string
@@ -619,19 +968,19 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
   let routeName = "Imported Route";
   const metadataNameMatch = gpxText.match(/<metadata>[\s\S]*?<name>([\s\S]*?)<\/name>[\s\S]*?<\/metadata>/);
   if (metadataNameMatch) {
-    routeName = metadataNameMatch[1].trim();
+    routeName = decodeXmlText(metadataNameMatch[1]) || "Imported Route";
   } else {
     const nameMatch = gpxText.match(/<name>([\s\S]*?)<\/name>/);
-    if (nameMatch) routeName = nameMatch[1].trim();
+    if (nameMatch) routeName = decodeXmlText(nameMatch[1]) || "Imported Route";
   }
   
   let routeDesc = "No description provided.";
   const metadataDescMatch = gpxText.match(/<metadata>[\s\S]*?<desc>([\s\S]*?)<\/desc>[\s\S]*?<\/metadata>/);
   if (metadataDescMatch) {
-    routeDesc = metadataDescMatch[1].trim();
+    routeDesc = decodeXmlText(metadataDescMatch[1]) || "No description provided.";
   } else {
     const descMatch = gpxText.match(/<desc>([\s\S]*?)<\/desc>/);
-    if (descMatch) routeDesc = descMatch[1].trim();
+    if (descMatch) routeDesc = decodeXmlText(descMatch[1]) || "No description provided.";
   }
   
   const rawPts = [];
@@ -646,10 +995,10 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
     const trkInner = trkMatch[1];
     
     const sNameMatch = trkInner.match(/<name>([\s\S]*?)<\/name>/);
-    const sName = sNameMatch ? sNameMatch[1].trim() : `Segment ${rawTrackSegments.length + 1}`;
+    const sName = sNameMatch ? (decodeXmlText(sNameMatch[1]) || `Segment ${rawTrackSegments.length + 1}`) : `Segment ${rawTrackSegments.length + 1}`;
     
     const sDescMatch = trkInner.match(/<desc>([\s\S]*?)<\/desc>/);
-    const sDesc = sDescMatch ? sDescMatch[1].trim() : "";
+    const sDesc = sDescMatch ? decodeXmlText(sDescMatch[1]) : "";
     
     // Extract trackpoints inside this track
     const pts = extractPointsFromXml(trkInner, "trkpt");
@@ -784,14 +1133,14 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
     const ele = ptData.ele;
     const inner = match[2] || "";
     
-    const nMatch = inner.match(/<name>([^<]*)<\/name>/);
-    const name = nMatch ? nMatch[1].trim() : `Waypoint ${wptIdx + 1}`;
+    const nMatch = inner.match(/<name>([\s\S]*?)<\/name>/);
+    const name = nMatch ? (decodeXmlText(nMatch[1]) || `Waypoint ${wptIdx + 1}`) : `Waypoint ${wptIdx + 1}`;
     
-    const sMatch = inner.match(/<sym>([^<]*)<\/sym>/);
-    let sym = sMatch ? sMatch[1].trim() : "icons/services.svg";
+    const sMatch = inner.match(/<sym>([\s\S]*?)<\/sym>/);
+    let sym = sMatch ? (decodeXmlText(sMatch[1]) || "icons/services.svg") : "icons/services.svg";
     
-    const dMatch = inner.match(/<desc>([^<]*)<\/desc>/);
-    const desc = dMatch ? dMatch[1].trim() : "";
+    const dMatch = inner.match(/<desc>([\s\S]*?)<\/desc>/);
+    const desc = dMatch ? decodeXmlText(dMatch[1]) : "";
 
     let customExtension = null;
     const stationMatch = inner.match(/<(?:ca:)?station([^>]*)>([\s\S]*?)<\/(?:ca:)?station>/);
@@ -803,9 +1152,9 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
       const idMatch = attrs.match(/id="([^"]+)"/);
       const subtypeMatch = attrs.match(/subtype="([^"]+)"/);
       
-      const type = typeMatch ? typeMatch[1] : null;
-      const id = idMatch ? idMatch[1] : `station-${wptIdx}`;
-      const subtype = subtypeMatch ? subtypeMatch[1] : null;
+      const type = typeMatch ? decodeXmlText(typeMatch[1]) : null;
+      const id = idMatch ? decodeXmlText(idMatch[1]) : `station-${wptIdx}`;
+      const subtype = subtypeMatch ? decodeXmlText(subtypeMatch[1]) : null;
 
       const passes = [];
       const passRegex = /<(?:ca:)?pass\b([^>]*)\/?>/g;
@@ -818,23 +1167,30 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
         const cutoffClockM = pAttrs.match(/cutoff_clock="([^"]+)"/);
         const cutoffElapsedM = pAttrs.match(/cutoff_elapsed="([^"]+)"/);
         const targetArrivalM = pAttrs.match(/target_arrival="([^"]+)"/);
+        const stretchStrategyM = pAttrs.match(/stretch_strategy="([^"]+)"/);
+        const pacerAllowedM = pAttrs.match(/pacer_allowed="(true|false)"/);
         const etaEarliestM = pAttrs.match(/eta_earliest="([^"]+)"/);
         const etaLatestM = pAttrs.match(/eta_latest="([^"]+)"/);
         const weatherCondM = pAttrs.match(/weather_cond="([^"]+)"/);
         const weatherTempM = pAttrs.match(/weather_temp_c="([^"]+)"/);
         
-        passes.push({
+        const parsedPass = {
           num: parseInt(numM ? numM[1] : "1"),
           dist_m: parseFloat(distM ? distM[1] : "0"),
-          label: labelM ? labelM[1] : "",
-          cutoff_clock: cutoffClockM ? cutoffClockM[1] : "",
-          cutoff_elapsed: cutoffElapsedM ? cutoffElapsedM[1] : "",
-          target_arrival: targetArrivalM ? targetArrivalM[1] : "",
-          eta_earliest: etaEarliestM ? etaEarliestM[1] : "",
-          eta_latest: etaLatestM ? etaLatestM[1] : "",
-          weather_cond: weatherCondM ? weatherCondM[1] : "",
+          label: labelM ? decodeXmlText(labelM[1]) : "",
+          cutoff_clock: cutoffClockM ? decodeXmlText(cutoffClockM[1]) : "",
+          cutoff_elapsed: cutoffElapsedM ? decodeXmlText(cutoffElapsedM[1]) : "",
+          target_arrival: targetArrivalM ? decodeXmlText(targetArrivalM[1]) : "",
+          stretch_strategy: stretchStrategyM ? decodeXmlText(stretchStrategyM[1]) : "",
+          eta_earliest: etaEarliestM ? decodeXmlText(etaEarliestM[1]) : "",
+          eta_latest: etaLatestM ? decodeXmlText(etaLatestM[1]) : "",
+          weather_cond: weatherCondM ? decodeXmlText(weatherCondM[1]) : "",
           weather_temp_c: weatherTempM ? parseFloat(weatherTempM[1]) : null
-        });
+        };
+        if (pacerAllowedM) {
+          parsedPass.pacer_allowed = pacerAllowedM[1] === "true";
+        }
+        passes.push(parsedPass);
       }
 
       let accessibility = {};
@@ -871,14 +1227,14 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
         navigation_alert = {
           severity: (nAttrs.match(/severity="([^"]+)"/) || [])[1] || "info",
           turn_type: (nAttrs.match(/turn_type="([^"]+)"/) || [])[1] || "straight",
-          prompt: (nAttrs.match(/prompt="([^"]+)"/) || [])[1] || ""
+          prompt: decodeXmlText((nAttrs.match(/prompt="([^"]+)"/) || [])[1] || "")
         };
       }
 
       let photo_url = null;
-      const photoUrlMatch = stationInner.match(/<(?:ca:)?photo_url>([^<]+)<\/(?:ca:)?photo_url>/) || inner.match(/<link[^>]+href="([^"]+)"/);
+      const photoUrlMatch = stationInner.match(/<(?:ca:)?photo_url>([\s\S]*?)<\/(?:ca:)?photo_url>/) || inner.match(/<link[^>]+href="([^"]+)"/);
       if (photoUrlMatch) {
-        photo_url = photoUrlMatch[1];
+        photo_url = decodeXmlText(photoUrlMatch[1]);
       }
 
       customExtension = {
@@ -888,27 +1244,32 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
       };
     }
 
-    let closestIdx = 0;
-    let minSpatialDist = Infinity;
     const nameLower = name.toLowerCase();
     const symLower = sym.toLowerCase();
-    const isFinish = nameLower.includes("finish") || nameLower.includes("end") || symLower.includes("finish") || symLower.includes("end");
-    const startIndex = isFinish ? Math.floor(trackpoints.length / 2) : 0;
+    const isStart = nameLower.includes("start") || symLower.includes("start");
+    const isFinish = nameLower.includes("finish") || /\bend\b/.test(nameLower) || symLower.includes("finish") || /\bend\b/.test(symLower);
+    const passMode = (isStart && !isFinish) ? "first" : (isFinish && !isStart) ? "last" : "all";
 
-    for (let idx = startIndex; idx < trackpoints.length; idx++) {
-      const trk = trackpoints[idx];
-      const dist = haversine(lat, lon, trk.lat, trk.lon);
-      if (dist < minSpatialDist) {
-        minSpatialDist = dist;
-        closestIdx = idx;
-      }
+    const detectedPasses = detectWaypointPasses(trackpoints, lat, lon, { passMode });
+    let closestIdx = detectedPasses.length > 0 ? detectedPasses[0].idx : 0;
+    let primaryDistM = trackpoints[closestIdx]?.dist_m || 0;
+
+    // If the GPX already carries explicit <ca:pass> entries, anchor the waypoint's
+    // primary index/distance to its earliest pass rather than overriding author data.
+    if (customExtension?.station?.passes?.length > 0 && trackpoints.length > 0) {
+      customExtension.station.passes.sort((a, b) => (a.dist_m || 0) - (b.dist_m || 0));
+      primaryDistM = customExtension.station.passes[0].dist_m || 0;
+      closestIdx = findClosestTrackpointIndexByDist(trackpoints, primaryDistM);
     }
 
     // Fallback: If no custom station extension exists, infer one from description/name keywords
+    // and populate all detected outbound/inbound/loop passes automatically.
     if (!customExtension) {
       const descLower = desc.toLowerCase();
-      const hasWater = descLower.includes("water") || descLower.includes("spring") || descLower.includes("creek") || nameLower.includes("water") || nameLower.includes("spring") || nameLower.includes("creek");
-      const hasFood = descLower.includes("food") || descLower.includes("aid") || descLower.includes("station") || nameLower.includes("food") || nameLower.includes("aid") || nameLower.includes("station");
+      // Recognize standard ultra-marathon shorthand like "AS#4 & 6 Bent" or "AS 3 Jarosa"
+      const isAidAbbrev = /\bas\s*#\s*\d+/i.test(name) || /\bas\s+\d+\b/i.test(name);
+      const hasWater = isAidAbbrev || descLower.includes("water") || descLower.includes("spring") || descLower.includes("creek") || nameLower.includes("water") || nameLower.includes("spring") || nameLower.includes("creek");
+      const hasFood = isAidAbbrev || descLower.includes("food") || descLower.includes("aid") || descLower.includes("station") || nameLower.includes("food") || nameLower.includes("aid") || nameLower.includes("station");
       const hasToilets = descLower.includes("bathroom") || descLower.includes("toilet") || descLower.includes("wc") || nameLower.includes("bathroom") || nameLower.includes("toilet") || nameLower.includes("wc");
       const hasMedical = descLower.includes("medical") || descLower.includes("first aid") || nameLower.includes("medical") || nameLower.includes("first aid");
 
@@ -934,12 +1295,17 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
         sleep_area: false
       };
 
-      const wptDistM = trackpoints[closestIdx]?.dist_m || 0;
-      const passes = [{
-        num: 1,
-        dist_m: wptDistM,
-        label: nameLower.includes("start") ? "Start" : (isFinish ? "End" : "")
-      }];
+      const passes = detectedPasses.length > 0
+        ? detectedPasses.map((dp, index) => ({
+            num: index + 1,
+            dist_m: dp.dist_m,
+            label: buildDefaultPassLabel(index, detectedPasses.length, isStart, isFinish),
+          }))
+        : [{
+            num: 1,
+            dist_m: primaryDistM,
+            label: buildDefaultPassLabel(0, 1, isStart, isFinish),
+          }];
 
       customExtension = {
         station: {
@@ -955,7 +1321,7 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
 
       // Refine default symbol to match subtype
       if (sym === "icons/services.svg") {
-        if (nameLower.includes("start")) {
+        if (isStart) {
           sym = "icons/start.svg";
         } else if (isFinish) {
           sym = "icons/finish.svg";
@@ -976,11 +1342,21 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
     }
 
     if (customExtension?.station && customExtension.station.passes.length === 0) {
-      customExtension.station.passes.push({
-        num: 1,
-        dist_m: trackpoints[closestIdx]?.dist_m || 0,
-        label: name
-      });
+      if (detectedPasses.length > 0) {
+        customExtension.station.passes = detectedPasses.map((dp, index) => ({
+          num: index + 1,
+          dist_m: dp.dist_m,
+          label: detectedPasses.length > 1
+            ? buildDefaultPassLabel(index, detectedPasses.length, isStart, isFinish)
+            : name,
+        }));
+      } else {
+        customExtension.station.passes.push({
+          num: 1,
+          dist_m: primaryDistM,
+          label: name
+        });
+      }
     }
 
     waypoints.push({
@@ -992,7 +1368,7 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
       sym,
       desc,
       closestTrackpointIndex: closestIdx,
-      dist_m: trackpoints[closestIdx]?.dist_m || 0,
+      dist_m: primaryDistM,
       extensions: customExtension
     });
     wptIdx++;
@@ -1115,11 +1491,11 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
       executionPlan.sectors.push({
         start_dist_m: parseFloat(startDistM ? startDistM[1] : "0"),
         end_dist_m: parseFloat(endDistM ? endDistM[1] : "0"),
-        name: nameM ? nameM[1] : "Sector",
+        name: nameM ? decodeXmlText(nameM[1]) : "Sector",
         terrain: terrainVal,
         target_pace_min: parseFloat(targetPaceM ? targetPaceM[1] : "10"),
-        strategy: stratM ? stratM[1].trim() : "",
-        nutrition: nutM ? nutM[1].trim() : ""
+        strategy: stratM ? decodeXmlText(stratM[1]) : "",
+        nutrition: nutM ? decodeXmlText(nutM[1]) : ""
       });
     }
   }
@@ -1152,11 +1528,11 @@ export function parseGPX(gpxText, units = "imperial", desertThresholdMiles = 8.0
  */
 export function parseKML(kmlText, units = "imperial") {
   // Extract Document name
-  const docNameMatch = kmlText.match(/<Document>[\s\S]*?<name>([^<]+)<\/name>/);
-  const routeName = docNameMatch ? docNameMatch[1].trim() : "Imported KML Route";
+  const docNameMatch = kmlText.match(/<Document>[\s\S]*?<name>([\s\S]*?)<\/name>/);
+  const routeName = docNameMatch ? (decodeXmlText(docNameMatch[1]) || "Imported KML Route") : "Imported KML Route";
 
-  const descMatch = kmlText.match(/<Document>[\s\S]*?<description>([^<]+)<\/description>/);
-  const routeDesc = descMatch ? descMatch[1].trim() : "No description provided.";
+  const descMatch = kmlText.match(/<Document>[\s\S]*?<description>([\s\S]*?)<\/description>/);
+  const routeDesc = descMatch ? (decodeXmlText(descMatch[1]) || "No description provided.") : "No description provided.";
 
   const coordsMatch = kmlText.match(/<coordinates>([\s\S]*?)<\/coordinates>/);
   if (!coordsMatch) {
@@ -1206,11 +1582,11 @@ export function parseKML(kmlText, units = "imperial") {
     const lat = parseFloat(parts[1]);
     const ele = parts[2] ? parseFloat(parts[2]) : 0;
 
-    const nameMatch = inner.match(/<name>([^<]+)<\/name>/);
-    const name = nameMatch ? nameMatch[1].trim() : `Waypoint ${wptIdx + 1}`;
+    const nameMatch = inner.match(/<name>([\s\S]*?)<\/name>/);
+    const name = nameMatch ? (decodeXmlText(nameMatch[1]) || `Waypoint ${wptIdx + 1}`) : `Waypoint ${wptIdx + 1}`;
 
-    const descMatch = inner.match(/<description>([^<]+)<\/description>/);
-    const desc = descMatch ? descMatch[1].trim() : "";
+    const descMatch = inner.match(/<description>([\s\S]*?)<\/description>/);
+    const desc = descMatch ? decodeXmlText(descMatch[1]) : "";
 
     waypoints.push({
       id: `kml-wpt-${wptIdx}`,
@@ -1809,11 +2185,17 @@ export function reconcileCourse(route, extractionPayload, units = "imperial", no
         (up) => up.num === p.num && Math.abs(up.dist_m - p.dist_m) < 10
       );
       if (!duplicate) {
-        uniquePasses.push(p);
+        uniquePasses.push({ ...p });
       } else {
         if (!duplicate.label && p.label) duplicate.label = p.label;
         if (!duplicate.cutoff_clock && p.cutoff_clock) duplicate.cutoff_clock = p.cutoff_clock;
         if (!duplicate.cutoff_elapsed && p.cutoff_elapsed) duplicate.cutoff_elapsed = p.cutoff_elapsed;
+        if (typeof duplicate.pacer_allowed !== "boolean" && typeof p.pacer_allowed === "boolean") {
+          duplicate.pacer_allowed = p.pacer_allowed;
+        }
+        if (!duplicate.stretch_strategy && p.stretch_strategy) {
+          duplicate.stretch_strategy = p.stretch_strategy;
+        }
       }
     });
     passes = uniquePasses;
@@ -1830,66 +2212,37 @@ export function reconcileCourse(route, extractionPayload, units = "imperial", no
       const overrideLat = parseFloat(override.lat);
       const overrideLon = parseFloat(override.lon);
 
-      // Automatic Multi-Pass Detection along the trackpoints
-      const distances = trackpoints.map(pt => haversine(overrideLat, overrideLon, pt.lat, pt.lon));
-      const detectedPasses = [];
-      const thresholdM = 200;
-
-      for (let i = 1; i < distances.length - 1; i++) {
-        const prev = distances[i - 1];
-        const curr = distances[i];
-        const next = distances[i + 1];
-
-        if (curr < prev && curr < next && curr < thresholdM) {
-          detectedPasses.push({
-            idx: i,
-            dist_m: trackpoints[i].dist_m,
-            spatial_dist: curr
-          });
-        }
-      }
-
-      // Collapse duplicate/adjacent passes within 2000m
-      const mergedPasses = [];
-      detectedPasses.forEach(p => {
-        if (mergedPasses.length === 0) {
-          mergedPasses.push(p);
-        } else {
-          const last = mergedPasses[mergedPasses.length - 1];
-          if (p.dist_m - last.dist_m < 2000) {
-            if (p.spatial_dist < last.spatial_dist) {
-              mergedPasses[mergedPasses.length - 1] = p;
-            }
-          } else {
-            mergedPasses.push(p);
-          }
-        }
+      // Reuse shared multi-pass detector so coordinate overrides also handle
+      // start/finish endpoints and flat GPS plateaus reliably.
+      const mergedPasses = detectWaypointPasses(trackpoints, overrideLat, overrideLon, {
+        thresholdM: 200,
+        minPassSeparationM: 2000,
       });
 
-      // Update passes array using the detected passes
       if (mergedPasses.length > 0) {
+        const nameLower = (name || "").toLowerCase();
+        const isStart = nameLower.includes("start");
+        const isFinish = nameLower.includes("finish") || /\bend\b/.test(nameLower);
+        const sourcePasses = passes;
         passes = mergedPasses.map((mp, index) => {
-          const originalPass = station.passes?.[index];
-          return {
+          const originalPass =
+            sourcePasses.find((p) => p.num === index + 1) || sourcePasses[index];
+          const builtPass = {
             num: index + 1,
             dist_m: mp.dist_m,
-            label: originalPass?.label || (mergedPasses.length > 1 ? (index === 0 ? "Outbound" : "Inbound") : ""),
+            label: originalPass?.label || buildDefaultPassLabel(index, mergedPasses.length, isStart, isFinish),
             cutoff_clock: originalPass?.cutoff_clock || null,
             cutoff_elapsed: originalPass?.cutoff_elapsed || null
           };
-        });
-        
-        closestIdx = mergedPasses[0].idx;
-      } else {
-        // Fallback to absolute closest if no local minimum under 200m was found
-        let minSpatialDist = Infinity;
-        trackpoints.forEach((pt, idx) => {
-          const dist = haversine(overrideLat, overrideLon, pt.lat, pt.lon);
-          if (dist < minSpatialDist) {
-            minSpatialDist = dist;
-            closestIdx = idx;
+          if (typeof originalPass?.pacer_allowed === "boolean") {
+            builtPass.pacer_allowed = originalPass.pacer_allowed;
           }
+          if (originalPass?.stretch_strategy) {
+            builtPass.stretch_strategy = originalPass.stretch_strategy;
+          }
+          return builtPass;
         });
+        closestIdx = mergedPasses[0].idx;
       }
 
       // Calculate spatial mismatch warning using the final selected closestIdx
@@ -1972,17 +2325,17 @@ export function reconcileCourse(route, extractionPayload, units = "imperial", no
     const desc = descParts.join(" | ");
 
     // Build standard extension dictionary format
-    const customExtension = {
-      station: {
-        id: stationId,
-        type,
-        subtype,
-        passes,
-        accessibility: station.accessibility || {},
-        services: station.services || {},
-        navigation_alert: station.navigation_alert || null,
-      },
+    const reconciledStation = {
+      id: stationId,
+      type,
+      subtype,
+      passes,
+      accessibility: { ...(station.accessibility || {}) },
+      services: { ...(station.services || {}) },
+      navigation_alert: station.navigation_alert || null,
     };
+    syncStationPacerAccessibility(reconciledStation);
+    const customExtension = { station: reconciledStation };
 
     // Remove old waypoint with same ID if exists to prevent duplicate addition
     const existingIndex = updatedWaypoints.findIndex((w) => w.id === stationId);
@@ -2060,15 +2413,15 @@ export function getMetricsForPoint(route, currentIdx) {
   const currentPt = pts[currentIdx];
   const currentDist = currentPt.dist_m;
 
-  // 1. Find Next Aid Station / POI
-  // We sort waypoints by distance and find the first one past currentDist that is an aid station or segmenting POI
-  const nextAidWpt = route.waypoints
-    .filter(w => w.dist_m > currentDist + 1 && (w.extensions?.station?.type === "segmenting" || w.sym.includes("aid_station")))
+  // 1. Find Next Aid Station / POI pass
+  // Flatten multi-pass stations so both outbound and inbound visits appear in NEXT AS.
+  const nextAidPass = flattenWaypointPasses(route)
+    .filter(p => p.dist_m > currentDist + 1 && (p.wpt.extensions?.station?.type === "segmenting" || (p.wpt.sym || "").includes("aid_station")))
     .sort((a, b) => a.dist_m - b.dist_m)[0];
 
   let nextAid = null;
-  if (nextAidWpt) {
-    const endIdx = nextAidWpt.closestTrackpointIndex;
+  if (nextAidPass) {
+    const endIdx = nextAidPass.closestTrackpointIndex;
     
     // Calculate gain/loss between currentIdx and endIdx
     let gain = 0;
@@ -2082,12 +2435,12 @@ export function getMetricsForPoint(route, currentIdx) {
     }
 
     nextAid = {
-      name: nextAidWpt.name,
-      dist_m: nextAidWpt.dist_m - currentDist,
-      absolute_dist_m: nextAidWpt.dist_m,
+      name: nextAidPass.displayName,
+      dist_m: nextAidPass.dist_m - currentDist,
+      absolute_dist_m: nextAidPass.dist_m,
       gain_m: gain,
       loss_m: loss,
-      cutoff_clock: nextAidWpt.extensions?.station?.passes?.[0]?.cutoff_clock || null
+      cutoff_clock: nextAidPass.cutoff_clock || null
     };
   }
 
@@ -2165,7 +2518,7 @@ export function serializeGPX(route) {
       if (passes.length > 0) {
         xml += `        <ca:passes>\n`;
         passes.forEach((p) => {
-          xml += `          <ca:pass num="${p.num}" dist_m="${p.dist_m.toFixed(1)}"${p.label ? ` label="${escapeXml(p.label)}"` : ""}${p.cutoff_clock ? ` cutoff_clock="${escapeXml(p.cutoff_clock)}"` : ""}${p.cutoff_elapsed ? ` cutoff_elapsed="${escapeXml(p.cutoff_elapsed)}"` : ""}/>\n`;
+          xml += `          <ca:pass num="${p.num}" dist_m="${p.dist_m.toFixed(1)}"${p.label ? ` label="${escapeXml(p.label)}"` : ""}${p.cutoff_clock ? ` cutoff_clock="${escapeXml(p.cutoff_clock)}"` : ""}${p.cutoff_elapsed ? ` cutoff_elapsed="${escapeXml(p.cutoff_elapsed)}"` : ""}${p.stretch_strategy ? ` stretch_strategy="${escapeXml(p.stretch_strategy)}"` : ""}${typeof p.pacer_allowed === "boolean" ? ` pacer_allowed="${p.pacer_allowed}"` : ""}/>\n`;
         });
         xml += `        </ca:passes>\n`;
       }
@@ -2464,9 +2817,10 @@ export function autoSegmentCourse(route) {
 
   const splits = new Set([0, Math.round(totalDist)]);
 
-  (route.waypoints || []).forEach(wpt => {
-    if (wpt.dist_m > 50 && wpt.dist_m < totalDist - 50) {
-      splits.add(Math.round(wpt.dist_m));
+  const flattenedPasses = flattenWaypointPasses(route);
+  flattenedPasses.forEach(entry => {
+    if (entry.dist_m > 50 && entry.dist_m < totalDist - 50) {
+      splits.add(Math.round(entry.dist_m));
     }
   });
 
@@ -2512,8 +2866,8 @@ export function autoSegmentCourse(route) {
     const basePace = profile.basePaces[cls.key] || profile.basePaces.flat || 10.0;
     const targetPace = parseFloat((basePace * goal.mult).toFixed(1));
 
-    const endWpt = (route.waypoints || []).find(w => Math.abs(w.dist_m - eDist) < 150);
-    const sName = endWpt ? `➔ ${endWpt.name}` : `${cls.label} Segment`;
+    const endPass = flattenedPasses.find(p => Math.abs(p.dist_m - eDist) < 150);
+    const sName = endPass ? `➔ ${endPass.displayName}` : `${cls.label} Segment`;
 
     sectors.push({
       start_dist_m: sDist,
@@ -2523,7 +2877,7 @@ export function autoSegmentCourse(route) {
       avg_grade: grade,
       target_pace_min: targetPace,
       strategy: `${cls.label} (${grade.toFixed(1)}%). Target ${targetPace} min/mi effort.`,
-      nutrition: endWpt ? `Rest break (~${Math.round(profile.restDurationMin * goal.restMult)} mins at ${endWpt.name}).` : "Regular hydration."
+      nutrition: endPass ? `Rest break (~${Math.round(profile.restDurationMin * goal.restMult)} mins at ${endPass.displayName}).` : "Regular hydration."
     });
   }
 

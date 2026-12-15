@@ -64,10 +64,143 @@ export function calculateBearing(lat1, lon1, lat2, lon2) {
   return (Math.atan2(y, x) * toDeg + 360) % 360;
 }
 
+export const METERS_PER_FOOT = 0.3048;
+export const SWOOP_MIN_RANGE_M = 3000 * METERS_PER_FOOT; // 914.4 m (3,000 ft) close to aid stations
+export const SWOOP_MAX_RANGE_M = 20000 * METERS_PER_FOOT; // 6,096 m (20,000 ft) cruising follow height
+export const DEFAULT_SWOOP_RAMP_DIST_M = 2400; // ~1.5 miles smooth ramp-out and ramp-in
+export const SWOOP_SPEED_REF_RANGE_M = 1500; // Baseline camera range (m) where slider speeds were calibrated
+const DEPARTURE_HEADING_ALIGN_SEC = 1.5;
+
+/**
+ * Scales playback speed linearly with active camera distance so apparent ground
+ * speed stays consistent across zoom levels (slower when zoomed in tight near an
+ * aid station, faster when zoomed out to show a wider valley).
+ *
+ * Clamps the multiplier to `[minFactor, maxFactor]` so extreme ranges or invalid
+ * readings cannot stall playback or cause runaway leaps.
+ *
+ * @param {number} baseSpeed Unscaled speed (m/s) or timestamp replay multiplier
+ * @param {number} cameraRangeM Active camera distance from target in meters
+ * @param {Object} [options]
+ * @param {number} [options.referenceRangeM=SWOOP_SPEED_REF_RANGE_M] Range where multiplier equals 1.0
+ * @param {number} [options.minFactor=0.2] Minimum multiplier clamp
+ * @param {number} [options.maxFactor=8.0] Maximum multiplier clamp
+ * @returns {number} Range-scaled speed
+ */
+export function computeRangeScaledSpeed(baseSpeed, cameraRangeM, options = {}) {
+  const {
+    referenceRangeM = SWOOP_SPEED_REF_RANGE_M,
+    minFactor = 0.2,
+    maxFactor = 8.0,
+  } = options;
+  if (!Number.isFinite(baseSpeed) || baseSpeed <= 0) return 0;
+  if (
+    !Number.isFinite(cameraRangeM) ||
+    cameraRangeM <= 0 ||
+    !Number.isFinite(referenceRangeM) ||
+    referenceRangeM <= 0
+  ) {
+    return baseSpeed;
+  }
+  const factor = Math.max(minFactor, Math.min(maxFactor, cameraRangeM / referenceRangeM));
+  return baseSpeed * factor;
+}
+
+/**
+ * Quintic smootherstep easing with zero first and second derivatives at both
+ * endpoints so camera swoops accelerate and level off without abrupt jerk.
+ * @param {number} t Normalized progress (clamped to [0, 1])
+ * @returns {number} Eased progress in [0, 1]
+ */
+function smootherstep(t) {
+  const x = Math.max(0, Math.min(1, t));
+  return x * x * x * (x * (x * 6 - 15) + 10);
+}
+
+/**
+ * Computes the target camera follow range (in meters) along a route so playback
+ * starts close to a paused aid station (`minRangeM`, default 3,000 ft), smoothly
+ * swoops out to cruising follow height (`maxRangeM`, default 20,000 ft), and
+ * mirrors the curve back down to `minRangeM` when nearing the next pause stop.
+ *
+ * When `willPauseAtStops` is false (e.g., "No Aid Pause" enabled), the camera only
+ * swoops out from `departureDistM` (when departing near a stop) and stays at
+ * `maxRangeM` past intermediate stops. On legs shorter than `2 * rampDistM`, the
+ * ramp compresses symmetrically to half the leg and scales peak height linearly
+ * below `rampDistM` so tight gaps stay smooth instead of spiking abruptly.
+ *
+ * @param {number} currentDistM Current cumulative distance along the route (meters)
+ * @param {Object} [options]
+ * @param {Array<number>} [options.pauseDistancesM=[]] Sorted cumulative distances where playback pauses
+ * @param {boolean} [options.willPauseAtStops=true] Whether playback will pause at intermediate stops
+ * @param {number|null} [options.departureDistM=null] Distance where playback started near a stop (used when not pausing)
+ * @param {number} [options.minRangeM=SWOOP_MIN_RANGE_M] Closest range at aid stations (meters)
+ * @param {number} [options.maxRangeM=SWOOP_MAX_RANGE_M] Cruising range between aid stations (meters)
+ * @param {number} [options.rampDistM=DEFAULT_SWOOP_RAMP_DIST_M] Distance over which to swoop out or in (meters)
+ * @returns {number} Target camera range in meters
+ */
+export function computeSwoopCameraRange(currentDistM, options = {}) {
+  const {
+    pauseDistancesM = [],
+    willPauseAtStops = true,
+    departureDistM = null,
+    minRangeM = SWOOP_MIN_RANGE_M,
+    maxRangeM = SWOOP_MAX_RANGE_M,
+    rampDistM = DEFAULT_SWOOP_RAMP_DIST_M,
+  } = options;
+
+  const dist = Number.isFinite(currentDistM) ? Math.max(0, currentDistM) : 0;
+  const span = Math.max(0, maxRangeM - minRangeM);
+  if (span === 0 || rampDistM <= 0) return maxRangeM;
+
+  if (!willPauseAtStops) {
+    if (departureDistM === null || !Number.isFinite(departureDistM)) {
+      return maxRangeM;
+    }
+    return minRangeM + span * smootherstep(Math.max(0, dist - departureDistM) / rampDistM);
+  }
+
+  let prevStop = null;
+  let nextStop = null;
+  for (let i = 0; i < pauseDistancesM.length; i++) {
+    const stopDist = pauseDistancesM[i];
+    if (!Number.isFinite(stopDist)) continue;
+    if (stopDist <= dist) {
+      prevStop = stopDist;
+    } else {
+      nextStop = stopDist;
+      break;
+    }
+  }
+
+  if (prevStop === null && nextStop === null) {
+    if (departureDistM !== null && Number.isFinite(departureDistM)) {
+      return minRangeM + span * smootherstep(Math.max(0, dist - departureDistM) / rampDistM);
+    }
+    return maxRangeM;
+  }
+
+  if (prevStop === null) {
+    return minRangeM + span * smootherstep((nextStop - dist) / rampDistM);
+  }
+  if (nextStop === null) {
+    return minRangeM + span * smootherstep((dist - prevStop) / rampDistM);
+  }
+
+  const legLength = nextStop - prevStop;
+  if (legLength <= 0) return minRangeM;
+
+  const effectiveRamp = Math.min(rampDistM, legLength / 2);
+  const legPeakFactor = Math.min(1, legLength / rampDistM);
+  const outEase = smootherstep((dist - prevStop) / effectiveRamp);
+  const inEase = smootherstep((nextStop - dist) / effectiveRamp);
+  return minRangeM + span * legPeakFactor * outEase * inEase;
+}
+
 /**
  * Spherical linear interpolation for heading (handles 360 wrap)
  */
-function slerpHeading(current, target, factor) {
+export function slerpHeading(current, target, factor) {
   let diff = target - current;
   while (diff < -180) diff += 360;
   while (diff > 180) diff -= 360;
@@ -134,10 +267,14 @@ export class Map3DController {
     this.turnRateFactor = 0.015;
 
     // Simulation State
+    this.hasInitializedCamera = false;
     this.currentCameraLat = 0;
     this.currentCameraLng = 0;
     this.currentCameraAltitude = 0;
     this.currentCameraHeading = 0;
+    this.currentCameraRange = null;
+    this.headingAlignRemainingSec = 0;
+    this.headingAlignDurationSec = DEPARTURE_HEADING_ALIGN_SEC;
 
     // Callbacks
     this.onHeadingChange = null;
@@ -639,8 +776,9 @@ export class Map3DController {
    * Synchronizes map view / camera target to a specific trackpoint by index.
    * @param {number} trkptIndex Trackpoint index to snap to
    * @param {boolean} smooth True if using camera flyTo animation, false for instantaneous jump
+   * @param {Object} [options] Optional camera overrides `{ range, heading }`
    */
-  syncToTrackpoint(trkptIndex, smooth = false) {
+  syncToTrackpoint(trkptIndex, smooth = false, options = {}) {
     if (!this.map || !this.activeRoute) return;
     const pt = this.activeRoute.trackpoints[trkptIndex];
     if (!pt) return;
@@ -652,15 +790,22 @@ export class Map3DController {
       this.currentTrackMarker.position = { lat: pt.lat, lng: pt.lon, altitude: 35 };
     }
 
+    const resolvedRange = Number.isFinite(options.range) ? options.range : this.cameraRange;
+    const resolvedHeading = Number.isFinite(options.heading) ? options.heading : (Number.isFinite(this.map.heading) ? this.map.heading : 0);
+
+    this.hasInitializedCamera = true;
     this.currentCameraLat = pt.lat;
     this.currentCameraLng = pt.lon;
     this.currentCameraAltitude = pt.ele;
+    this.currentCameraRange = resolvedRange;
+    this.currentCameraHeading = resolvedHeading;
+    this.headingAlignRemainingSec = 0;
 
     const targetCamera = {
       center: { lat: pt.lat, lng: pt.lon, altitude: pt.ele },
-      range: this.cameraRange, 
+      range: resolvedRange,
       tilt: this.cameraTilt,
-      heading: this.map.heading, // maintain current heading
+      heading: resolvedHeading,
     };
 
     if (smooth) {
@@ -672,16 +817,48 @@ export class Map3DController {
       this.map.center = targetCamera.center;
       this.map.range = targetCamera.range;
       this.map.tilt = targetCamera.tilt;
+      this.map.heading = targetCamera.heading;
     }
+  }
+
+  /**
+   * Primes the follow camera when starting or resuming playback so any active
+   * flyTo finishes cleanly, heading rapidly but smoothly aligns with the
+   * departing trail direction (including 180-degree turnarounds), and range
+   * picks up seamlessly without an abrupt jump.
+   *
+   * @param {Object} pt Starting trackpoint `{lat, lon, ele}`
+   * @param {number} targetHeading Departing bearing in degrees [0, 360)
+   * @param {number} [targetRange=SWOOP_MIN_RANGE_M] Initial target range in meters
+   */
+  prepareForDeparture(pt, targetHeading, targetRange = SWOOP_MIN_RANGE_M) {
+    if (!this.map || !pt) return;
+    if (typeof this.map.stopCameraAnimation === "function") {
+      this.map.stopCameraAnimation();
+    }
+
+    this.hasInitializedCamera = true;
+    this.currentCameraLat = pt.lat;
+    this.currentCameraLng = pt.lon;
+    this.currentCameraAltitude = pt.ele;
+    this.currentCameraHeading = Number.isFinite(this.map.heading) ? this.map.heading : targetHeading;
+    this.currentCameraRange = (Number.isFinite(this.map.range) && this.map.range > 0)
+      ? this.map.range
+      : targetRange;
+    this.headingAlignDurationSec = DEPARTURE_HEADING_ALIGN_SEC;
+    this.headingAlignRemainingSec = DEPARTURE_HEADING_ALIGN_SEC;
   }
 
   /**
    * Smoothly animates map camera along the route for fly-through showcase using bungee physics.
    * @param {Object} pt Trackpoint coordinate `{lat, lon, ele}`
    * @param {number} targetHeading Math heading angle looking forward
+   * @param {number} [speedScale=1] Playback speed slider multiplier
+   * @param {Object} [options] Optional per-frame overrides `{ targetRange, dt }`
+   * @returns {number|undefined} The camera range (meters) applied on this frame
    */
-  updateCamera(pt, targetHeading, speedScale = 1) {
-    if (!this.map || !pt) return;
+  updateCamera(pt, targetHeading, speedScale = 1, options = {}) {
+    if (!this.map || !pt) return undefined;
 
     if (pt && typeof pt.index === "number") {
       this.currentTrackpointIndex = Math.floor(pt.index);
@@ -692,11 +869,16 @@ export class Map3DController {
     }
     this.updateProgressPolyline(this.currentTrackpointIndex);
 
-    if (this.currentCameraAltitude === 0) {
+    const safeDt = Number.isFinite(options.dt) ? Math.max(0.001, Math.min(0.1, options.dt)) : (1 / 60);
+    const desiredRange = Number.isFinite(options.targetRange) ? options.targetRange : this.cameraRange;
+
+    if (!this.hasInitializedCamera) {
+      this.hasInitializedCamera = true;
       this.currentCameraLat = pt.lat;
       this.currentCameraLng = pt.lon;
       this.currentCameraAltitude = pt.ele;
       this.currentCameraHeading = targetHeading;
+      this.currentCameraRange = desiredRange;
     }
 
     // Apply a loose "bungee" lerp to the camera's focal point.
@@ -708,19 +890,36 @@ export class Map3DController {
     
     // Scale down the turn rate factor in inverse proportion to the square root of the playback speed scale
     const baseTurnFactor = Math.min(0.12, this.turnRateFactor + (avgSpacing > 30 ? 0.05 : 0));
-    const turnFactor = baseTurnFactor / Math.sqrt(speedScale);
+    const cruiseTurnFactor = baseTurnFactor / Math.sqrt(Math.max(1, speedScale));
+
+    // Temporarily boost heading alignment right after departing a stop so the camera
+    // rotates smoothly into the outbound bearing, then eases back into cruise damping.
+    let turnFactor = cruiseTurnFactor;
+    if (this.headingAlignRemainingSec > 0) {
+      const alignWeight = smootherstep(this.headingAlignRemainingSec / this.headingAlignDurationSec);
+      const fastAlignFactor = 1 - Math.exp(-6.0 * safeDt);
+      turnFactor = cruiseTurnFactor + (Math.max(cruiseTurnFactor, fastAlignFactor) - cruiseTurnFactor) * alignWeight;
+      this.headingAlignRemainingSec = Math.max(0, this.headingAlignRemainingSec - safeDt);
+    }
 
     this.currentCameraLat += (pt.lat - this.currentCameraLat) * centerFactor;
     this.currentCameraLng += (pt.lon - this.currentCameraLng) * centerFactor;
     this.currentCameraAltitude += (pt.ele - this.currentCameraAltitude) * centerFactor;
 
-    // Heavily damp the turn rate
     this.currentCameraHeading = slerpHeading(this.currentCameraHeading, targetHeading, turnFactor);
 
+    if (this.currentCameraRange === null || !Number.isFinite(this.currentCameraRange)) {
+      this.currentCameraRange = desiredRange;
+    } else {
+      const rangeFactor = 1 - Math.exp(-10.0 * safeDt);
+      this.currentCameraRange += (desiredRange - this.currentCameraRange) * rangeFactor;
+    }
+
     this.map.center = { lat: this.currentCameraLat, lng: this.currentCameraLng, altitude: this.currentCameraAltitude };
-    this.map.range = this.cameraRange;
+    this.map.range = this.currentCameraRange;
     this.map.tilt = this.cameraTilt;
     this.map.heading = this.currentCameraHeading;
+    return this.currentCameraRange;
   }
 
   /**
